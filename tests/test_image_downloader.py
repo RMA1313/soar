@@ -17,6 +17,7 @@ from soar_harvester.image_downloader import (
     ImageDownloadResponseError,
     ImageDownloadTimeoutError,
     download_original_image,
+    resolve_listing_asset_source,
     resolve_original_asset_source,
 )
 from soar_harvester.settings import Settings
@@ -313,6 +314,38 @@ def test_resolve_original_asset_source_prefers_payload_url() -> None:
     )
     assert source.url.endswith("token=secret")
     assert source.requires_auth
+
+
+def test_resolve_listing_asset_source_uses_payload_url() -> None:
+    resolved = resolve_listing_asset_source(
+        {
+            "listingType": "VIDEO",
+            "image_url": "https://cdn.example/listing-original/142107?token=secret",
+        },
+        "142107",
+    )
+    assert resolved.status == "downloadable"
+    assert resolved.source is not None
+    assert resolved.source.url.endswith("token=secret")
+    assert resolved.source.requires_auth
+
+
+def test_resolve_listing_asset_source_marks_unsupported_types() -> None:
+    resolved = resolve_listing_asset_source(
+        {"listingType": "COLLECTION", "filename": "listing/prod/9/thumb.jpg"},
+        "9",
+    )
+    assert resolved.status == "unsupported_asset_type"
+    assert resolved.source is None
+
+
+def test_resolve_listing_asset_source_marks_missing_asset() -> None:
+    resolved = resolve_listing_asset_source(
+        {"listingType": "LO_FI", "isAccessibleToCurrentUser": True},
+        "9",
+    )
+    assert resolved.status == "no_original_asset"
+    assert resolved.source is None
 
 
 def test_download_command_help_includes_new_command() -> None:

@@ -11,7 +11,11 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from soar_harvester.db_models import Listing
+from soar_harvester.db_models import (
+    DiscoveryCatalog,
+    DiscoveryEnumerationCheckpoint,
+    Listing,
+)
 from soar_harvester.image_downloader import DownloadedImageAsset
 from soar_harvester.inspect_models import NormalizedGeoModel, NormalizedListingMetadata
 from soar_harvester.inspect_redact import redact_url
@@ -29,6 +33,25 @@ class ListingWrite:
     image_downloaded_at: datetime | None = None
     status: str = "complete"
     last_error: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class DiscoveryCatalogWrite:
+    source_id: str
+    discovered_at: datetime
+    last_seen_at: datetime
+    discovery_source: str
+    summary: dict[str, Any] | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class DiscoveryEnumerationCheckpointWrite:
+    source: str
+    current_offset: int
+    page_size: int
+    started_at: datetime
+    last_progress_at: datetime
+    completion_state: str
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -187,3 +210,63 @@ def get_listing(session: Session, source_id: str) -> dict[str, Any] | None:
         if result[key] is not None:
             result[key] = json.loads(result[key])
     return result
+
+
+def discovery_catalog_values(item: DiscoveryCatalogWrite) -> dict[str, Any]:
+    return {
+        "source": "soar",
+        "source_id": item.source_id,
+        "discovered_at": _utc(item.discovered_at) or datetime.now(UTC),
+        "last_seen_at": _utc(item.last_seen_at) or datetime.now(UTC),
+        "discovery_source": item.discovery_source,
+        "summary": item.summary,
+    }
+
+
+def upsert_discovery_catalog(
+    session: Session, item: DiscoveryCatalogWrite
+) -> DiscoveryCatalog:
+    values = discovery_catalog_values(item)
+    statement = insert(DiscoveryCatalog).values(**values)
+    excluded = statement.excluded
+    upsert_statement = statement.on_conflict_do_update(
+        constraint="uq_discovery_catalog_source_source_id",
+        set_={
+            "last_seen_at": excluded.last_seen_at,
+            "discovery_source": excluded.discovery_source,
+            "summary": func.coalesce(excluded.summary, DiscoveryCatalog.summary),
+        },
+    ).returning(DiscoveryCatalog)
+    return session.scalars(upsert_statement).one()
+
+
+def discovery_enumeration_checkpoint_values(
+    item: DiscoveryEnumerationCheckpointWrite,
+) -> dict[str, Any]:
+    return {
+        "source": item.source,
+        "current_offset": item.current_offset,
+        "page_size": item.page_size,
+        "started_at": _utc(item.started_at) or datetime.now(UTC),
+        "last_progress_at": _utc(item.last_progress_at) or datetime.now(UTC),
+        "completion_state": item.completion_state,
+    }
+
+
+def upsert_discovery_enumeration_checkpoint(
+    session: Session, item: DiscoveryEnumerationCheckpointWrite
+) -> DiscoveryEnumerationCheckpoint:
+    values = discovery_enumeration_checkpoint_values(item)
+    statement = insert(DiscoveryEnumerationCheckpoint).values(**values)
+    excluded = statement.excluded
+    upsert_statement = statement.on_conflict_do_update(
+        constraint="uq_discovery_enumeration_checkpoint_source",
+        set_={
+            "current_offset": excluded.current_offset,
+            "page_size": excluded.page_size,
+            "started_at": excluded.started_at,
+            "last_progress_at": excluded.last_progress_at,
+            "completion_state": excluded.completion_state,
+        },
+    ).returning(DiscoveryEnumerationCheckpoint)
+    return session.scalars(upsert_statement).one()

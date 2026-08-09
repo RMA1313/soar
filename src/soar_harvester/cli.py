@@ -2,16 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import typer
+from sqlalchemy import BigInteger, cast, func, select
 
 from soar_harvester.db import check_database, make_session_factory
-from soar_harvester.discovery import fetch_discovery_page
-from soar_harvester.fetch_pipeline import FetchPipelineError, run_fetch_pipeline
+from soar_harvester.db_models import (
+    DiscoveryCatalog,
+    DiscoveryEnumerationCheckpoint,
+    Listing,
+)
+from soar_harvester.discovery import (
+    DiscoveryCatalogEntry,
+    fetch_discovery_page,
+)
+from soar_harvester.fetch_pipeline import (
+    FetchPipelineError,
+    FetchPipelineLimits,
+    run_fetch_pipeline,
+)
 from soar_harvester.image_downloader import (
     AssetSource,
     ImageDownloadAuthError,
@@ -30,7 +44,15 @@ from soar_harvester.inspect_parse import (
 )
 from soar_harvester.inspect_redact import redact_url
 from soar_harvester.logging import configure_logging, get_logger
-from soar_harvester.persistence import ListingWrite, get_listing, upsert_listing
+from soar_harvester.persistence import (
+    DiscoveryCatalogWrite,
+    DiscoveryEnumerationCheckpointWrite,
+    ListingWrite,
+    get_listing,
+    upsert_discovery_catalog,
+    upsert_discovery_enumeration_checkpoint,
+    upsert_listing,
+)
 from soar_harvester.raw_snapshot import (
     listing_snapshot_paths,
     load_raw_snapshot,
@@ -94,6 +116,30 @@ def _is_listing_endpoint(url: str) -> bool:
 
 def _api_base_url(base_url: str) -> str:
     return base_url.rstrip("/").replace("beta.soar.earth", "api-beta.soar.earth")
+
+
+def _discovery_summary_from_raw(
+    raw_item: dict[str, Any], next_cursor: str | int | None
+) -> dict[str, Any] | None:
+    summary: dict[str, Any] = {
+        key: value
+        for key, value in raw_item.items()
+        if key in {"title", "label", "userName", "listingType", "seoTitle"}
+        and isinstance(value, str)
+    }
+    if next_cursor is not None:
+        summary["nextCursor"] = next_cursor
+    return summary or None
+
+
+def _next_offset(
+    page_offset: int, page_size: int, next_cursor: str | int | None
+) -> int:
+    if isinstance(next_cursor, int):
+        return next_cursor
+    if isinstance(next_cursor, str) and next_cursor.isdigit():
+        return int(next_cursor)
+    return page_offset + page_size
 
 
 @app.command("discovery-probe")
@@ -207,6 +253,277 @@ def discovery_probe() -> None:
             )
 
     asyncio.run(_probe())
+
+
+@app.command("discover")
+def discover(
+    limit: int | None = typer.Option(None, "--limit"),
+    page_size: int = typer.Option(50, "--page-size"),
+    resume: bool = typer.Option(False, "--resume"),
+    restart: bool = typer.Option(False, "--restart"),
+) -> None:
+    settings = get_settings()
+    session_factory = make_session_factory(settings.database_url)
+    logger = get_logger(command="discover")
+
+    async def _discover() -> dict[str, Any]:
+        endpoint = "/v1/listings?orderBy=CREATED&onlyMaps=false&minimized=true"
+        now = datetime.now(UTC)
+        started_at = now
+        last_progress_at = now
+        pages_fetched = 0
+        total_rows = 0
+        new_count = 0
+        existing_count = 0
+        first_sampled_ids: list[str] = []
+        last_sampled_ids: list[str] = []
+        seen_ids: set[str] = set()
+        seen_page_signatures: set[tuple[str, ...]] = set()
+        stop_reason = "exhausted"
+        offset = 0
+        checkpoint_source = "soar-discovery-enumeration"
+
+        started_monotonic = time.monotonic()
+
+        def _elapsed() -> float:
+            return time.monotonic() - started_monotonic
+
+        with session_factory() as session:
+            existing_checkpoint = session.execute(
+                select(DiscoveryEnumerationCheckpoint).where(
+                    DiscoveryEnumerationCheckpoint.source == checkpoint_source
+                )
+            ).scalar_one_or_none()
+            if restart:
+                if resume:
+                    raise typer.BadParameter(
+                        "--resume and --restart cannot be used together."
+                    )
+                offset = 0
+                started_at = now
+            elif existing_checkpoint is not None:
+                if existing_checkpoint.page_size != page_size:
+                    raise typer.BadParameter(
+                        "Cannot resume discovery with a different page size; "
+                        "rerun with --restart."
+                    )
+                if existing_checkpoint.completion_state == "completed":
+                    catalog_total = session.execute(
+                        select(func.count()).select_from(DiscoveryCatalog).where(
+                            DiscoveryCatalog.source == "soar"
+                        )
+                    ).scalar_one()
+                    return {
+                        "pages_fetched": 0,
+                        "total_rows": 0,
+                        "catalog_total": catalog_total,
+                        "new_ids": 0,
+                        "existing_ids": 0,
+                        "first_sampled_ids": [],
+                        "last_sampled_ids": [],
+                        "stop_reason": "already-completed",
+                        "current_offset": existing_checkpoint.current_offset,
+                        "elapsed_seconds": 0.0,
+                    }
+                offset = existing_checkpoint.current_offset
+                started_at = existing_checkpoint.started_at
+                last_progress_at = existing_checkpoint.last_progress_at
+            elif resume:
+                raise typer.BadParameter(
+                    "No discovery checkpoint exists to resume from."
+                )
+
+        try:
+            async with httpx.AsyncClient(
+                base_url=_api_base_url(settings.soar_base_url),
+                timeout=httpx.Timeout(20.0),
+                follow_redirects=True,
+            ) as client:
+                while True:
+                    if limit is not None and len(seen_ids) >= limit:
+                        stop_reason = "limit-reached"
+                        break
+
+                    effective_limit = page_size
+                    if limit is not None:
+                        effective_limit = min(
+                            effective_limit, limit - len(seen_ids)
+                        )
+                        if effective_limit < 1:
+                            stop_reason = "limit-reached"
+                            break
+
+                    page_endpoint = (
+                        f"{endpoint}&limit={effective_limit}&offset={offset}"
+                        if "?" in endpoint
+                        else f"{endpoint}?limit={effective_limit}&offset={offset}"
+                    )
+                    page = await fetch_discovery_page(
+                        client, endpoint=page_endpoint
+                    )
+                    pages_fetched += 1
+                    ids_in_page = [
+                        item.id for item in page.listings if item.id is not None
+                    ]
+                    page_signature = tuple(str(item_id) for item_id in ids_in_page)
+                    if page_signature in seen_page_signatures:
+                        stop_reason = "repeated-page"
+                        break
+                    seen_page_signatures.add(page_signature)
+                    if not ids_in_page:
+                        stop_reason = "empty-page"
+                        break
+
+                    page_entries: list[DiscoveryCatalogEntry] = []
+                    page_new_ids = 0
+                    for item in page.listings:
+                        if item.id is None:
+                            continue
+                        source_id = str(item.id)
+                        if source_id in seen_ids:
+                            continue
+                        seen_ids.add(source_id)
+                        page_new_ids += 1
+                        if len(first_sampled_ids) < 5:
+                            first_sampled_ids.append(source_id)
+                        last_sampled_ids.append(source_id)
+                        if len(last_sampled_ids) > 5:
+                            last_sampled_ids.pop(0)
+                        raw_item = next(
+                            raw
+                            for raw in page.raw_payload.get("listings", [])
+                            if isinstance(raw, dict)
+                            and str(raw.get("id")) == source_id
+                        )
+                        page_entries.append(
+                            DiscoveryCatalogEntry(
+                                source_id=source_id,
+                                discovered_at=now,
+                                last_seen_at=now,
+                                discovery_source="frontend-feed",
+                                summary=_discovery_summary_from_raw(
+                                    raw_item, page.next_cursor
+                                ),
+                            )
+                        )
+                        if limit is not None and len(seen_ids) >= limit:
+                            stop_reason = "limit-reached"
+                            break
+
+                    if page_new_ids == 0:
+                        stop_reason = "no-new-ids"
+                        break
+
+                    with session_factory.begin() as session:
+                        for entry in page_entries:
+                            existing = (
+                                session.execute(
+                                    select(DiscoveryCatalog.id).where(
+                                        DiscoveryCatalog.source == "soar",
+                                        DiscoveryCatalog.source_id
+                                        == entry.source_id,
+                                    )
+                                ).first()
+                                is not None
+                            )
+                            if existing:
+                                existing_count += 1
+                            else:
+                                new_count += 1
+                            upsert_discovery_catalog(
+                                session,
+                                DiscoveryCatalogWrite(
+                                    source_id=entry.source_id,
+                                    discovered_at=entry.discovered_at,
+                                    last_seen_at=entry.last_seen_at,
+                                    discovery_source=entry.discovery_source,
+                                    summary=entry.summary,
+                                ),
+                            )
+                        offset = _next_offset(offset, page_size, page.next_cursor)
+                        last_progress_at = datetime.now(UTC)
+                        upsert_discovery_enumeration_checkpoint(
+                            session,
+                            DiscoveryEnumerationCheckpointWrite(
+                                source=checkpoint_source,
+                                current_offset=offset,
+                                page_size=page_size,
+                                started_at=started_at,
+                                last_progress_at=last_progress_at,
+                                completion_state="running",
+                            ),
+                        )
+                    total_rows += len(page_entries)
+
+                    if page.next_cursor is None or len(page.listings) < effective_limit:
+                        stop_reason = "pagination-exhausted"
+                        break
+        except KeyboardInterrupt:
+            with session_factory.begin() as session:
+                upsert_discovery_enumeration_checkpoint(
+                    session,
+                    DiscoveryEnumerationCheckpointWrite(
+                        source=checkpoint_source,
+                        current_offset=offset,
+                        page_size=page_size,
+                        started_at=started_at,
+                        last_progress_at=last_progress_at,
+                        completion_state="interrupted",
+                    ),
+                )
+            raise
+
+        if stop_reason == "pagination-exhausted":
+            with session_factory.begin() as session:
+                upsert_discovery_enumeration_checkpoint(
+                    session,
+                    DiscoveryEnumerationCheckpointWrite(
+                        source=checkpoint_source,
+                        current_offset=offset,
+                        page_size=page_size,
+                        started_at=started_at,
+                        last_progress_at=datetime.now(UTC),
+                        completion_state="completed",
+                    ),
+                )
+
+        catalog_total = 0
+        with session_factory() as session:
+            catalog_total = session.execute(
+                select(func.count()).select_from(DiscoveryCatalog).where(
+                    DiscoveryCatalog.source == "soar"
+                )
+            ).scalar_one()
+
+        return {
+            "pages_fetched": pages_fetched,
+            "total_rows": total_rows,
+            "catalog_total": catalog_total,
+            "new_ids": new_count,
+            "existing_ids": existing_count,
+            "first_sampled_ids": first_sampled_ids,
+            "last_sampled_ids": last_sampled_ids,
+            "stop_reason": stop_reason,
+            "current_offset": offset,
+            "elapsed_seconds": _elapsed(),
+        }
+
+    logger.info("starting_discover", resume=resume, restart=restart)
+    try:
+        output = asyncio.run(_discover())
+    except typer.BadParameter as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    except KeyboardInterrupt:
+        typer.echo("discovery interrupted; checkpoint preserved", err=True)
+        raise typer.Exit(code=130) from None
+        typer.echo(f"offset: {output['current_offset']}")
+        typer.echo(f"pages fetched this run: {output['pages_fetched']}")
+        typer.echo(f"total catalog rows: {output['catalog_total']}")
+        typer.echo(f"new IDs: {output['new_ids']}")
+        typer.echo(f"existing IDs: {output['existing_ids']}")
+        typer.echo(f"elapsed: {output['elapsed_seconds']:.1f}s")
+        typer.echo(f"stop reason: {output['stop_reason']}")
 
 
 def _inspect_listing(
@@ -439,6 +756,186 @@ async def _browser_cookie_provider(settings: Any) -> dict[str, str]:
     return await with_persistent_context(settings, _handler)
 
 
+def _dedupe_batch_inputs(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for value in values:
+        candidate = value.strip()
+        if not candidate:
+            continue
+        listing_id = normalize_listing_id(candidate)
+        if listing_id in seen:
+            continue
+        seen.add(listing_id)
+        ordered.append(listing_id)
+    return ordered
+
+
+def _read_batch_ids(path: Path) -> list[str]:
+    return _dedupe_batch_inputs(path.read_text(encoding="utf-8").splitlines())
+
+
+def _catalog_listing_ids(
+    session_factory: Any,
+    *,
+    failed_only: bool,
+) -> list[str]:
+    with session_factory() as session:
+        rows = session.execute(
+            select(DiscoveryCatalog.source_id, Listing.status)
+            .select_from(DiscoveryCatalog)
+            .outerjoin(
+                Listing,
+                (Listing.source == "soar")
+                & (Listing.source_id == DiscoveryCatalog.source_id),
+            )
+            .where(DiscoveryCatalog.source == "soar")
+            .order_by(
+                cast(DiscoveryCatalog.source_id, BigInteger),
+                DiscoveryCatalog.source_id,
+            )
+        ).all()
+    selected: list[str] = []
+    for source_id, status in rows:
+        if failed_only:
+            if status != "failed":
+                continue
+        elif status == "complete":
+            continue
+        selected.append(str(source_id))
+    return selected
+
+
+def _batch_progress_line(
+    *,
+    total: int,
+    completed: int,
+    skipped: int,
+    metadata_only: int,
+    failed: int,
+    active: int,
+    started_monotonic: float,
+) -> str:
+    elapsed = time.monotonic() - started_monotonic
+    return (
+        f"total={total} completed={completed} skipped={skipped} "
+        f"metadata-only={metadata_only} "
+        f"failed={failed} active={active} elapsed={elapsed:.1f}s"
+    )
+
+
+def _run_batch_fetch(
+    *,
+    settings: Any,
+    listing_ids: list[str],
+    force: bool,
+    concurrency: int,
+    image_concurrency: int,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    api_limit = asyncio.Semaphore(concurrency)
+    image_limit = asyncio.Semaphore(image_concurrency)
+    completed = 0
+    skipped = 0
+    metadata_only = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+    failed_items: list[dict[str, str]] = []
+
+    async def _worker(listing_id: str) -> dict[str, Any]:
+        try:
+            result = await run_fetch_pipeline(
+                settings=settings,
+                value=listing_id,
+                force=force,
+                limits=FetchPipelineLimits(
+                    api_semaphore=api_limit,
+                    image_semaphore=image_limit,
+                ),
+            )
+            return {"listing_id": listing_id, "result": result}
+        except FetchPipelineError as exc:
+            return {"listing_id": listing_id, "error": f"{exc.stage}: {exc}"}
+        except Exception as exc:
+            return {
+                "listing_id": listing_id,
+                "error": f"fetch: {type(exc).__name__}",
+            }
+
+    async def _run() -> dict[str, Any]:
+        nonlocal completed, skipped, metadata_only, failed
+        queue = list(listing_ids)
+        in_flight: set[asyncio.Task[dict[str, Any]]] = set()
+        first_interrupt = False
+
+        def _spawn() -> None:
+            while queue and len(in_flight) < concurrency and not first_interrupt:
+                in_flight.add(asyncio.create_task(_worker(queue.pop(0))))
+
+        _spawn()
+        try:
+            while in_flight:
+                done, pending = await asyncio.wait(
+                    in_flight, return_when=asyncio.FIRST_COMPLETED
+                )
+                in_flight = set(pending)
+                for task in done:
+                    payload = task.result()
+                    if "error" in payload:
+                        failed += 1
+                        failed_items.append(
+                            {
+                                "listing_id": payload["listing_id"],
+                                "error": payload["error"],
+                            }
+                        )
+                        continue
+                    result = payload["result"]
+                    if result.asset_status != "downloadable":
+                        metadata_only += 1
+                    elif result.download_status == "existing" and result.persisted:
+                        skipped += 1
+                    else:
+                        completed += 1
+                    results.append(
+                        {
+                            "listing_id": result.listing_id,
+                            "download_status": result.download_status,
+                            "asset_status": result.asset_status,
+                            "acquisition_path": result.acquisition_path,
+                        }
+                    )
+                typer.echo(
+                    _batch_progress_line(
+                        total=len(listing_ids),
+                        completed=completed,
+                        skipped=skipped,
+                        metadata_only=metadata_only,
+                        failed=failed,
+                        active=len(in_flight),
+                        started_monotonic=started,
+                    )
+                )
+                _spawn()
+        except KeyboardInterrupt:
+            first_interrupt = True
+            for task in in_flight:
+                task.cancel()
+            raise
+        return {
+            "total": len(listing_ids),
+            "completed": completed,
+            "skipped": skipped,
+            "metadata_only": metadata_only,
+            "failed": failed,
+            "results": results,
+            "failed_items": failed_items,
+            "elapsed_seconds": time.monotonic() - started,
+        }
+
+    return asyncio.run(_run())
+
+
 @app.command("download")
 def download(value: str, force: bool = typer.Option(False, "--force")) -> None:
     settings = get_settings()
@@ -548,6 +1045,109 @@ def fetch(
         return
     for key, item in output.items():
         typer.echo(f"{key}: {item}")
+
+
+@app.command("fetch-many")
+def fetch_many(
+    values_path: Path,
+    limit: int | None = typer.Option(None, "--limit"),
+    concurrency: int = typer.Option(2, "--concurrency"),
+    image_concurrency: int | None = typer.Option(None, "--image-concurrency"),
+    force: bool = typer.Option(False, "--force"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    settings = get_settings()
+    logger = get_logger(command="fetch-many")
+    listing_ids = _read_batch_ids(values_path)
+    if limit is not None:
+        listing_ids = listing_ids[:limit]
+    if not listing_ids:
+        typer.echo("No listing IDs selected.", err=True)
+        raise typer.Exit(code=1)
+    effective_image_concurrency = image_concurrency or max(1, min(concurrency, 2))
+    logger.info(
+        "starting_fetch_many",
+        listing_count=len(listing_ids),
+        concurrency=concurrency,
+        image_concurrency=effective_image_concurrency,
+        force=force,
+    )
+    try:
+        output = _run_batch_fetch(
+            settings=settings,
+            listing_ids=listing_ids,
+            force=force,
+            concurrency=concurrency,
+            image_concurrency=effective_image_concurrency,
+        )
+    except KeyboardInterrupt:
+        typer.echo("batch interrupted; completed listings were preserved", err=True)
+        raise typer.Exit(code=130) from None
+    if json_output:
+        typer.echo(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    typer.echo(f"total selected: {output['total']}")
+    typer.echo(f"completed: {output['completed']}")
+    typer.echo(f"skipped: {output['skipped']}")
+    typer.echo(f"metadata-only: {output['metadata_only']}")
+    typer.echo(f"failed: {output['failed']}")
+    typer.echo(f"elapsed: {output['elapsed_seconds']:.1f}s")
+    if output["failed_items"]:
+        typer.echo("failed listings:")
+        for item in output["failed_items"]:
+            typer.echo(f"- {item['listing_id']}: {item['error']}")
+
+
+@app.command("fetch-catalog")
+def fetch_catalog(
+    limit: int | None = typer.Option(None, "--limit"),
+    concurrency: int = typer.Option(2, "--concurrency"),
+    image_concurrency: int | None = typer.Option(None, "--image-concurrency"),
+    force: bool = typer.Option(False, "--force"),
+    failed_only: bool = typer.Option(False, "--failed-only"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    settings = get_settings()
+    logger = get_logger(command="fetch-catalog")
+    session_factory = make_session_factory(settings.database_url)
+    listing_ids = _catalog_listing_ids(session_factory, failed_only=failed_only)
+    if limit is not None:
+        listing_ids = listing_ids[:limit]
+    if not listing_ids:
+        typer.echo("No catalog listings selected.", err=True)
+        raise typer.Exit(code=1)
+    effective_image_concurrency = image_concurrency or max(1, min(concurrency, 2))
+    logger.info(
+        "starting_fetch_catalog",
+        listing_count=len(listing_ids),
+        concurrency=concurrency,
+        image_concurrency=effective_image_concurrency,
+        force=force,
+        failed_only=failed_only,
+    )
+    try:
+        output = _run_batch_fetch(
+            settings=settings,
+            listing_ids=listing_ids,
+            force=force,
+            concurrency=concurrency,
+            image_concurrency=effective_image_concurrency,
+        )
+    except KeyboardInterrupt:
+        typer.echo("batch interrupted; completed listings were preserved", err=True)
+        raise typer.Exit(code=130) from None
+    if json_output:
+        typer.echo(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    typer.echo(f"total selected: {output['total']}")
+    typer.echo(f"completed: {output['completed']}")
+    typer.echo(f"skipped: {output['skipped']}")
+    typer.echo(f"failed: {output['failed']}")
+    typer.echo(f"elapsed: {output['elapsed_seconds']:.1f}s")
+    if output["failed_items"]:
+        typer.echo("failed listings:")
+        for item in output["failed_items"]:
+            typer.echo(f"- {item['listing_id']}: {item['error']}")
 
 
 @app.command("retry")

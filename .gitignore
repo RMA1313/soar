@@ -14,3 +14,4 @@ alembic/versions/__pycache__/
 db_data/
 *.log
 .soar-playwright-profile/
+data/

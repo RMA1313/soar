@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -24,6 +25,27 @@ class DiscoveryPage:
     next_cursor: str | int | None
     location_hints: list[Any]
     raw_payload: dict[str, Any]
+
+
+@dataclass(slots=True, frozen=True)
+class DiscoveryCatalogEntry:
+    source_id: str
+    discovered_at: datetime
+    last_seen_at: datetime
+    discovery_source: str
+    summary: dict[str, Any] | None = None
+
+
+@dataclass(slots=True)
+class DiscoveryRunResult:
+    pages_fetched: int
+    ids_seen: int
+    new_ids: int
+    existing_ids: int
+    first_sampled_ids: list[str]
+    last_sampled_ids: list[str]
+    stop_reason: str
+    entries: list[DiscoveryCatalogEntry]
 
 
 _SENSITIVE_KEYS = {
@@ -55,6 +77,14 @@ def _as_int(value: Any) -> int | None:
         return value
     if isinstance(value, str) and value.isdigit():
         return int(value)
+    return None
+
+
+def _as_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return str(value)
     return None
 
 
@@ -119,6 +149,149 @@ def parse_discovery_response(
         next_cursor=next_cursor if isinstance(next_cursor, (str, int)) else None,
         location_hints=location_hints,
         raw_payload=payload,
+    )
+
+
+def _current_utc() -> datetime:
+    return datetime.now(UTC)
+
+
+def _summary_from_item(item: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for key in ("title", "label", "userName", "listingType", "seoTitle"):
+        value = item.get(key)
+        if isinstance(value, str):
+            summary[key] = value
+    return summary
+
+
+def _normalize_page_size(page_size: int, max_page_size: int) -> int:
+    if page_size < 1:
+        return 1
+    return min(page_size, max_page_size)
+
+
+async def enumerate_catalog_pages(
+    client: httpx.AsyncClient,
+    *,
+    endpoint: str,
+    page_size: int,
+    limit: int | None = None,
+    max_page_size: int = 200,
+) -> DiscoveryRunResult:
+    page_size = _normalize_page_size(page_size, max_page_size)
+    now = _current_utc()
+    offset = 0
+    pages_fetched = 0
+    seen_ids: set[str] = set()
+    seen_page_signatures: set[tuple[str, ...]] = set()
+    first_sampled_ids: list[str] = []
+    last_sampled_ids: list[str] = []
+    entries: list[DiscoveryCatalogEntry] = []
+    stop_reason = "exhausted"
+
+    while True:
+        if limit is not None and len(seen_ids) >= limit:
+            stop_reason = "limit-reached"
+            break
+
+        effective_limit = page_size
+        if limit is not None:
+            effective_limit = min(effective_limit, limit - len(seen_ids))
+            if effective_limit < 1:
+                stop_reason = "limit-reached"
+                break
+
+        page_endpoint = (
+            f"{endpoint}&limit={effective_limit}&offset={offset}"
+            if "?" in endpoint
+            else f"{endpoint}?limit={effective_limit}&offset={offset}"
+        )
+        page = await fetch_discovery_page(client, endpoint=page_endpoint)
+        pages_fetched += 1
+        ids_in_page = [
+            item.id for item in page.listings if item.id is not None
+        ]
+        page_signature = tuple(str(item_id) for item_id in ids_in_page)
+        if page_signature in seen_page_signatures:
+            stop_reason = "repeated-page"
+            break
+        seen_page_signatures.add(page_signature)
+
+        if not ids_in_page:
+            stop_reason = "empty-page"
+            break
+
+        page_new_ids = 0
+        for item in page.listings:
+            if item.id is None:
+                continue
+            source_id = str(item.id)
+            if source_id in seen_ids:
+                continue
+            seen_ids.add(source_id)
+            page_new_ids += 1
+            if len(first_sampled_ids) < 5:
+                first_sampled_ids.append(source_id)
+            last_sampled_ids.append(source_id)
+            if len(last_sampled_ids) > 5:
+                last_sampled_ids.pop(0)
+            entries.append(
+                DiscoveryCatalogEntry(
+                    source_id=source_id,
+                    discovered_at=now,
+                    last_seen_at=now,
+                    discovery_source="frontend-feed",
+                    summary={
+                        **_summary_from_item(
+                            next(
+                                raw
+                                for raw in page.raw_payload.get("listings", [])
+                                if isinstance(raw, dict)
+                                and _as_str(raw.get("id")) == source_id
+                            )
+                        ),
+                        **(
+                            {"nextCursor": page.next_cursor}
+                            if page.next_cursor is not None
+                            else {}
+                        ),
+                    }
+                    or None,
+                )
+            )
+            if limit is not None and len(seen_ids) >= limit:
+                stop_reason = "limit-reached"
+                break
+
+        if page_new_ids == 0:
+            stop_reason = "no-new-ids"
+            break
+
+        if page.next_cursor is None:
+            stop_reason = "pagination-exhausted"
+            break
+
+        if isinstance(page.next_cursor, int):
+            offset = page.next_cursor
+        elif isinstance(page.next_cursor, str) and page.next_cursor.isdigit():
+            offset = int(page.next_cursor)
+        else:
+            offset += page_size
+
+        if len(page.listings) < effective_limit:
+            stop_reason = "pagination-exhausted"
+            break
+
+    return DiscoveryRunResult(
+        pages_fetched=pages_fetched,
+        ids_seen=len(seen_ids),
+        new_ids=len(entries),
+        existing_ids=0,
+        first_sampled_ids=first_sampled_ids,
+        last_sampled_ids=last_sampled_ids,
+        stop_reason=stop_reason,
+        entries=entries,
     )
 
 

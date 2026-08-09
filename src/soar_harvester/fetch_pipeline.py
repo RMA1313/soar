@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from soar_harvester.image_downloader import (
     ImageDownloadError,
     download_original_image,
     inspect_downloaded_image,
-    resolve_original_asset_source,
+    resolve_listing_asset_source,
 )
 from soar_harvester.inspect_browser import with_persistent_context
 from soar_harvester.inspect_models import NormalizedGeoModel, NormalizedListingMetadata
@@ -61,10 +62,26 @@ class FetchPipelineResult:
     image_bytes: int | None
     sha256: str | None
     persisted: bool
-    download_status: str
+    download_status: str | None
+    asset_status: str
     acquisition_path: str
     raw_snapshot_path: str | None
     image_skipped: bool
+
+
+@dataclass(slots=True, frozen=True)
+class FetchPipelineLimits:
+    api_semaphore: Any | None = None
+    image_semaphore: Any | None = None
+
+
+@asynccontextmanager
+async def _maybe_limit(semaphore: Any | None) -> Any:
+    if semaphore is None:
+        yield
+        return
+    async with semaphore:
+        yield
 
 
 def _geo_summary(geo: NormalizedGeoModel | None) -> str:
@@ -244,6 +261,7 @@ async def run_fetch_pipeline(
     settings: Any,
     value: str,
     force: bool = False,
+    limits: FetchPipelineLimits | None = None,
 ) -> FetchPipelineResult:
     listing_id = normalize_listing_id(value)
     session_factory = make_session_factory(settings.database_url)
@@ -279,6 +297,7 @@ async def run_fetch_pipeline(
             sha256=existing_image.sha256 or None,
             persisted=True,
             download_status=existing_image.status,
+            asset_status="downloadable",
             acquisition_path="reused",
             raw_snapshot_path=existing_row.get("raw_snapshot_path"),
             image_skipped=True,
@@ -293,9 +312,10 @@ async def run_fetch_pipeline(
         if existing_snapshot is not None and not force:
             raw_payload = existing_snapshot
         else:
-            async with SoarClient(settings.soar_base_url) as client:
-                result = await client.fetch_listing(listing_id)
-            raw_payload = result.raw_payload
+            async with _maybe_limit(None if limits is None else limits.api_semaphore):
+                async with SoarClient(settings.soar_base_url) as client:
+                    result = await client.fetch_listing(listing_id)
+                raw_payload = result.raw_payload
     except SoarListingNotFoundError:
         raise
     except SoarListingAuthError as exc:
@@ -337,40 +357,45 @@ async def run_fetch_pipeline(
     except Exception as exc:
         raise FetchPipelineError("normalize", "Failed to normalize metadata.") from exc
 
+    asset_resolution = resolve_listing_asset_source(raw_payload, listing_id)
     image: DownloadedImageAsset | None = existing_image
-    if force or image is None:
+    asset_status = asset_resolution.status
+    if asset_status == "downloadable" and (force or image is None):
         try:
-            source = resolve_original_asset_source(raw_payload, listing_id)
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0, connect=10.0),
-                follow_redirects=True,
-            ) as http_client:
-                try:
-                    image = await download_original_image(
-                        settings=settings,
-                        listing_id=listing_id,
-                        asset_source=source,
-                        client=http_client,
-                        force=force,
-                    )
-                except ImageDownloadAuthError:
-                    cookies = await _browser_cookie_provider(settings)
+            source = asset_resolution.source
+            assert source is not None
+            async with _maybe_limit(None if limits is None else limits.image_semaphore):
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(30.0, connect=10.0),
+                    follow_redirects=True,
+                ) as http_client:
+                    try:
+                        image = await download_original_image(
+                            settings=settings,
+                            listing_id=listing_id,
+                            asset_source=source,
+                            client=http_client,
+                            force=force,
+                        )
+                    except ImageDownloadAuthError:
+                        cookies = await _browser_cookie_provider(settings)
 
-                    async def _cookies() -> dict[str, str]:
-                        return cookies
+                        async def _cookies() -> dict[str, str]:
+                            return cookies
 
-                    image = await download_original_image(
-                        settings=settings,
-                        listing_id=listing_id,
-                        asset_source=source,
-                        client=http_client,
-                        force=force,
-                        cookie_provider=_cookies,
-                    )
+                        image = await download_original_image(
+                            settings=settings,
+                            listing_id=listing_id,
+                            asset_source=source,
+                            client=http_client,
+                            force=force,
+                            cookie_provider=_cookies,
+                        )
         except ImageDownloadError as exc:
             raise FetchPipelineError("image", "Failed to download image.") from exc
 
     persisted = False
+    status = "complete" if asset_status == "downloadable" else asset_status
     try:
         write = ListingWrite(
             metadata=metadata,
@@ -382,8 +407,8 @@ async def run_fetch_pipeline(
             fetched_at=datetime.now(UTC),
             metadata_fetched_at=metadata_fetched_at,
             image_downloaded_at=datetime.now(UTC) if image is not None else None,
-            status="complete",
-            last_error=None,
+            status=status,
+            last_error=None if asset_status == "downloadable" else asset_status,
         )
         with session_factory.begin() as session:
             upsert_listing(session, write)
@@ -408,7 +433,7 @@ async def run_fetch_pipeline(
                         image_downloaded_at=datetime.now(UTC)
                         if image is not None
                         else None,
-                        status="failed",
+                        status=status,
                         last_error=failure,
                     ),
                 )
@@ -438,6 +463,7 @@ async def run_fetch_pipeline(
         sha256=None if image is None else image.sha256 or None,
         persisted=persisted,
         download_status=None if image is None else image.status,
+        asset_status=asset_status,
         acquisition_path=acquisition_path,
         raw_snapshot_path=str(raw_snapshot.listing_json),
         image_skipped=image is not None and image.status != "downloaded",

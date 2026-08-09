@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -41,6 +42,13 @@ class AssetSource:
 
 
 @dataclass(slots=True, frozen=True)
+class ResolvedAssetSource:
+    source: AssetSource | None
+    status: str
+    reason: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
 class DownloadedImageAsset:
     listing_id: str
     path: Path
@@ -66,6 +74,7 @@ def inspect_downloaded_image(
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
         ".webp": "image/webp",
+        ".avif": "image/avif",
     }.get(path.suffix.lower())
     hasher = hashlib.sha256()
     prefix = bytearray()
@@ -108,6 +117,75 @@ def resolve_original_asset_source(
     )
 
 
+_DOWNLOADABLE_LISTING_TYPES = {
+    "GIF",
+    "LO_FI",
+}
+
+
+def _is_http_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value.startswith("http"):
+        return False
+    parsed = urlsplit(value)
+    return bool(parsed.scheme and parsed.netloc)
+
+
+def _listing_type(payload: dict[str, Any]) -> str | None:
+    value = payload.get("listingType")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _likely_image_type(payload: dict[str, Any]) -> bool:
+    filename = payload.get("filename")
+    if not isinstance(filename, str):
+        return False
+    suffix = Path(filename).suffix.lower()
+    return suffix in {".gif", ".png", ".jpg", ".jpeg", ".webp"}
+
+
+def resolve_listing_asset_source(
+    payload: dict[str, Any], listing_id: str
+) -> ResolvedAssetSource:
+    for key in ("image_url", "original_image_url", "original_url", "url"):
+        value = payload.get(key)
+        if isinstance(value, str) and _is_http_url(value):
+            return ResolvedAssetSource(
+                source=AssetSource(
+                    url=value,
+                    requires_auth=any(
+                        token in value for token in ("token=", "signature=")
+                        ),
+                    ),
+                status="downloadable",
+            )
+
+    listing_type = _listing_type(payload)
+    if listing_type is not None and listing_type not in _DOWNLOADABLE_LISTING_TYPES:
+        return ResolvedAssetSource(
+            source=None,
+            status="unsupported_asset_type",
+            reason=listing_type,
+        )
+
+    if not _likely_image_type(payload):
+        return ResolvedAssetSource(
+            source=None,
+            status="no_original_asset",
+            reason=listing_type,
+        )
+
+    requires_auth = not bool(payload.get("isAccessibleToCurrentUser", True)) or bool(
+        payload.get("isPremiumGated", False)
+    )
+    return ResolvedAssetSource(
+        source=AssetSource(
+            url=f"https://sp.soar.earth/listing-original/{listing_id}?subdomain=soar.earth",
+            requires_auth=requires_auth,
+        ),
+        status="downloadable",
+    )
+
+
 def _guess_extension(mime_type: str) -> str | None:
     mapping = {
         "image/gif": "gif",
@@ -115,6 +193,7 @@ def _guess_extension(mime_type: str) -> str | None:
         "image/jpeg": "jpg",
         "image/jpg": "jpg",
         "image/webp": "webp",
+        "image/avif": "avif",
     }
     return mapping.get(mime_type.lower())
 
@@ -320,6 +399,7 @@ async def download_original_image(
             "png": "image/png",
             "jpg": "image/jpeg",
             "webp": "image/webp",
+            "avif": "image/avif",
         }.get(extension)
         return DownloadedImageAsset(
             listing_id=listing_id,

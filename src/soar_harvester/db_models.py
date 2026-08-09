@@ -87,3 +87,47 @@ class Listing(Base):
     )
     status: Mapped[str] = mapped_column(Text, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)
+
+
+class DiscoveryCatalog(Base):
+    __tablename__ = "discovery_catalog"
+    __table_args__ = (
+        UniqueConstraint(
+            "source", "source_id", name="uq_discovery_catalog_source_source_id"
+        ),
+        Index("ix_discovery_catalog_discovery_source", "discovery_source"),
+        Index("ix_discovery_catalog_last_seen_at", "last_seen_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    source_id: Mapped[str] = mapped_column(Text, nullable=False)
+    discovered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    discovery_source: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
+class DiscoveryEnumerationCheckpoint(Base):
+    __tablename__ = "discovery_enumeration_checkpoint"
+    __table_args__ = (
+        UniqueConstraint(
+            "source", name="uq_discovery_enumeration_checkpoint_source"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    current_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_progress_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    completion_state: Mapped[str] = mapped_column(Text, nullable=False)
