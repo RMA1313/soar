@@ -25,6 +25,10 @@ class ListingWrite:
     raw_snapshot_path: Path | None = None
     fetched_at: datetime | None = None
     checked_at: datetime | None = None
+    metadata_fetched_at: datetime | None = None
+    image_downloaded_at: datetime | None = None
+    status: str = "complete"
+    last_error: str | None = None
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -103,9 +107,11 @@ def listing_values(item: ListingWrite) -> dict[str, Any]:
         ),
         "discovered_at": now,
         "fetched_at": _utc(item.fetched_at),
+        "metadata_fetched_at": _utc(item.metadata_fetched_at),
+        "image_downloaded_at": _utc(item.image_downloaded_at),
         "last_checked_at": now,
-        "status": "active",
-        "last_error": None,
+        "status": item.status,
+        "last_error": item.last_error,
     }
 
 
@@ -139,6 +145,8 @@ def upsert_listing(session: Session, item: ListingWrite) -> Listing:
             "last_checked_at",
             "status",
             "last_error",
+            "metadata_fetched_at",
+            "image_downloaded_at",
         }
     }
     upsert_statement = statement.on_conflict_do_update(

@@ -173,6 +173,7 @@ async def test_fetch_pipeline_happy_path(
         "soar_harvester.fetch_pipeline.make_session_factory",
         lambda _: _SessionFactory(store),
     )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
     monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", lambda *_: None)
 
     def parse_listing_payload(
@@ -239,6 +240,7 @@ async def test_fetch_pipeline_reuses_existing_image(
         "soar_harvester.fetch_pipeline.make_session_factory",
         lambda _: _SessionFactory(store),
     )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
     monkeypatch.setattr(
         "soar_harvester.fetch_pipeline.parse_listing_payload", lambda **_: _record()
     )
@@ -283,6 +285,11 @@ async def test_fetch_pipeline_reports_stage_failures(
         "soar_harvester.fetch_pipeline.save_raw_snapshot",
         lambda **_: pytest.fail("snapshot should not run"),
     )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.make_session_factory",
+        lambda _: _SessionFactory({}),
+    )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
     monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", lambda *_: None)
     with pytest.raises(FetchPipelineError) as excinfo:
         await run_fetch_pipeline(settings=settings, value="142107")
@@ -329,6 +336,7 @@ async def test_fetch_pipeline_browser_waits_for_listing_response(
         "soar_harvester.fetch_pipeline.make_session_factory",
         lambda _: _SessionFactory(store),
     )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
     monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", lambda *_: None)
     monkeypatch.setattr(
         "soar_harvester.fetch_pipeline.with_persistent_context", fake_context
@@ -350,3 +358,62 @@ async def test_fetch_pipeline_browser_waits_for_listing_response(
 
     assert result.acquisition_path == "browser"
     assert page.waited
+
+
+@pytest.mark.asyncio
+async def test_fetch_pipeline_force_redownloads_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store: dict[str, Any] = {}
+    existing = _image(tmp_path, status="existing")
+    called: dict[str, Any] = {"force": None}
+
+    async def fetch_listing(self: Any, listing_id: str) -> _Result:
+        return _Result(observation=_record(), raw_payload=_record().raw_payload)
+
+    def save_raw_snapshot(**kwargs: Any) -> RawSnapshotPaths:
+        listing_dir = tmp_path / "raw" / "142107"
+        listing_dir.mkdir(parents=True, exist_ok=True)
+        listing_json = listing_dir / "listing.json"
+        listing_json.write_text("{}", encoding="utf-8")
+        return RawSnapshotPaths(
+            listing_dir=listing_dir,
+            listing_json=listing_json,
+            crawl_json=listing_dir / "crawl.json",
+        )
+
+    async def download_original_image(**kwargs: Any) -> DownloadedImageAsset:
+        called["force"] = kwargs["force"]
+        return existing
+
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.SoarClient.fetch_listing", fetch_listing
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.save_raw_snapshot", save_raw_snapshot
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.download_original_image", download_original_image
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.make_session_factory",
+        lambda _: _SessionFactory(store),
+    )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.parse_listing_payload", lambda **_: _record()
+    )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", lambda *_: None)
+
+    settings = type(
+        "S",
+        (),
+        {
+            "soar_base_url": "https://beta.soar.earth",
+            "data_dir": str(tmp_path),
+            "database_url": "postgresql://example",
+        },
+    )()
+    await run_fetch_pipeline(settings=settings, value="142107", force=True)
+
+    assert called["force"] is True

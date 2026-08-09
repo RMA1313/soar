@@ -425,3 +425,42 @@ def fetch(
         return
     for key, item in output.items():
         typer.echo(f"{key}: {item}")
+
+
+@app.command("retry")
+def retry(
+    value: str,
+    force: bool = typer.Option(False, "--force"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    settings = get_settings()
+    logger = get_logger(command="retry")
+    listing_id = normalize_listing_id(value)
+    logger.info("starting_retry", listing_id=listing_id, force=force)
+
+    try:
+        result = asyncio.run(
+            run_fetch_pipeline(settings=settings, value=listing_id, force=force)
+        )
+    except FetchPipelineError as exc:
+        logger.error("retry_failed", listing_id=listing_id, stage=exc.stage)
+        typer.echo(f"{exc.stage}: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    output: dict[str, str | int | None] = {
+        "listing_id": result.listing_id,
+        "title": result.title,
+        "geo_summary": result.geo_summary,
+        "image_path": result.image_path,
+        "image_dimensions": result.image_dimensions,
+        "image_bytes": result.image_bytes,
+        "sha256": result.sha256,
+        "persisted_status": "persisted" if result.persisted else "not-persisted",
+        "download_status": result.download_status,
+        "acquisition_path": result.acquisition_path,
+    }
+    if json_output:
+        typer.echo(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    for key, item in output.items():
+        typer.echo(f"{key}: {item}")

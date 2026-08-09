@@ -49,7 +49,6 @@ def upgrade() -> None:
         sa.Column("raw_snapshot_path", sa.Text()),
         sa.Column("discovered_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("fetched_at", sa.DateTime(timezone=True)),
-        sa.Column("last_checked_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("status", sa.Text(), nullable=False),
         sa.Column("last_error", sa.Text()),
         sa.UniqueConstraint(

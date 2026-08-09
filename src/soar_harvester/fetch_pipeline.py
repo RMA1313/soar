@@ -13,6 +13,7 @@ from soar_harvester.image_downloader import (
     ImageDownloadAuthError,
     ImageDownloadError,
     download_original_image,
+    inspect_downloaded_image,
     resolve_original_asset_source,
 )
 from soar_harvester.inspect_browser import with_persistent_context
@@ -22,8 +23,8 @@ from soar_harvester.inspect_parse import (
     parse_listing_observation,
     parse_listing_payload,
 )
-from soar_harvester.persistence import ListingWrite, upsert_listing
-from soar_harvester.raw_snapshot import save_raw_snapshot
+from soar_harvester.persistence import ListingWrite, get_listing, upsert_listing
+from soar_harvester.raw_snapshot import load_raw_snapshot, save_raw_snapshot
 from soar_harvester.soar_client import (
     SoarClient,
     SoarClientError,
@@ -73,6 +74,63 @@ def _geo_summary(geo: NormalizedGeoModel | None) -> str:
     if geo.center is not None:
         parts.append(f"center={geo.center['lat']:.6f},{geo.center['lon']:.6f}")
     return " / ".join(parts)
+
+
+def _sanitize_error(stage: FetchStage, exc: Exception) -> str:
+    message = str(exc).strip().replace("\n", " ")
+    if not message:
+        message = "unexpected error"
+    return f"{stage}: {message}"
+
+
+def _is_valid_image(image: DownloadedImageAsset | None) -> bool:
+    return (
+        image is not None
+        and image.path.exists()
+        and image.path.suffix != ".part"
+        and image.path.stat().st_size == image.bytes_written
+    )
+
+
+def _load_existing_image(settings: Any, listing_id: str) -> DownloadedImageAsset | None:
+    try:
+        image = inspect_downloaded_image(settings.data_dir, listing_id)
+    except Exception:
+        return None
+    return image if _is_valid_image(image) else None
+
+
+def _load_existing_snapshot(settings: Any, listing_id: str) -> dict[str, Any] | None:
+    try:
+        return load_raw_snapshot(settings.data_dir, listing_id)
+    except Exception:
+        return None
+
+
+def _row_path(row: dict[str, Any] | None, key: str) -> Path | None:
+    value = None if row is None else row.get(key)
+    return None if value is None else Path(value)
+
+
+def _row_geo_summary(row: dict[str, Any] | None) -> str:
+    if row is None:
+        return "none"
+    parts: list[str] = []
+    geo_source = row.get("geo_source")
+    geo_confidence = row.get("geo_confidence")
+    if geo_source:
+        parts.append(str(geo_source))
+    if geo_confidence:
+        parts.append(str(geo_confidence))
+    center = row.get("center")
+    if isinstance(center, dict):
+        try:
+            parts.append(
+                f"center={center['lat']:.6f},{center['lon']:.6f}"
+            )
+        except Exception:
+            pass
+    return " / ".join(parts) if parts else "none"
 
 
 def _validate_pipeline_result(
@@ -188,12 +246,56 @@ async def run_fetch_pipeline(
     force: bool = False,
 ) -> FetchPipelineResult:
     listing_id = normalize_listing_id(value)
+    session_factory = make_session_factory(settings.database_url)
+    with session_factory.begin() as session:
+        existing_row = get_listing(session, listing_id)
+    existing_image = _load_existing_image(settings, listing_id)
+    existing_snapshot = _load_existing_snapshot(settings, listing_id)
+    existing_snapshot_path = _row_path(existing_row, "raw_snapshot_path")
+    if existing_snapshot is None and existing_snapshot_path is not None:
+        try:
+            existing_snapshot = load_raw_snapshot(settings.data_dir, listing_id)
+        except Exception:
+            existing_snapshot = None
+
+    if (
+        not force
+        and existing_row is not None
+        and existing_row.get("status") == "complete"
+        and existing_snapshot is not None
+        and existing_image is not None
+    ):
+        return FetchPipelineResult(
+            listing_id=listing_id,
+            title=existing_row.get("title"),
+            geo_summary=_row_geo_summary(existing_row),
+            image_path=str(existing_image.path),
+            image_dimensions=(
+                None
+                if existing_image.width is None or existing_image.height is None
+                else f"{existing_image.width}x{existing_image.height}"
+            ),
+            image_bytes=existing_image.bytes_written,
+            sha256=existing_image.sha256 or None,
+            persisted=True,
+            download_status=existing_image.status,
+            acquisition_path="reused",
+            raw_snapshot_path=existing_row.get("raw_snapshot_path"),
+            image_skipped=True,
+        )
+
     raw_payload: dict[str, Any]
-    acquisition_path = "api"
+    acquisition_path = (
+        "snapshot" if existing_snapshot is not None and not force else "api"
+    )
+    metadata_fetched_at = datetime.now(UTC)
     try:
-        async with SoarClient(settings.soar_base_url) as client:
-            result = await client.fetch_listing(listing_id)
-        raw_payload = result.raw_payload
+        if existing_snapshot is not None and not force:
+            raw_payload = existing_snapshot
+        else:
+            async with SoarClient(settings.soar_base_url) as client:
+                result = await client.fetch_listing(listing_id)
+            raw_payload = result.raw_payload
     except SoarListingNotFoundError:
         raise
     except SoarListingAuthError as exc:
@@ -231,45 +333,42 @@ async def run_fetch_pipeline(
             source="api/network" if acquisition_path == "api" else "dom",
         )
         metadata = observation.metadata
+        geo = observation.geo
     except Exception as exc:
         raise FetchPipelineError("normalize", "Failed to normalize metadata.") from exc
 
-    try:
-        geo = observation.geo
-    except Exception as exc:
-        raise FetchPipelineError("geo", "Failed to resolve geo.") from exc
+    image: DownloadedImageAsset | None = existing_image
+    if force or image is None:
+        try:
+            source = resolve_original_asset_source(raw_payload, listing_id)
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                follow_redirects=True,
+            ) as http_client:
+                try:
+                    image = await download_original_image(
+                        settings=settings,
+                        listing_id=listing_id,
+                        asset_source=source,
+                        client=http_client,
+                        force=force,
+                    )
+                except ImageDownloadAuthError:
+                    cookies = await _browser_cookie_provider(settings)
 
-    image: DownloadedImageAsset | None = None
-    try:
-        source = resolve_original_asset_source(raw_payload, listing_id)
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, connect=10.0),
-            follow_redirects=True,
-        ) as http_client:
-            try:
-                image = await download_original_image(
-                    settings=settings,
-                    listing_id=listing_id,
-                    asset_source=source,
-                    client=http_client,
-                    force=force,
-                )
-            except ImageDownloadAuthError:
-                cookies = await _browser_cookie_provider(settings)
+                    async def _cookies() -> dict[str, str]:
+                        return cookies
 
-                async def _cookies() -> dict[str, str]:
-                    return cookies
-
-                image = await download_original_image(
-                    settings=settings,
-                    listing_id=listing_id,
-                    asset_source=source,
-                    client=http_client,
-                    force=force,
-                    cookie_provider=_cookies,
-                )
-    except ImageDownloadError as exc:
-        raise FetchPipelineError("image", "Failed to download image.") from exc
+                    image = await download_original_image(
+                        settings=settings,
+                        listing_id=listing_id,
+                        asset_source=source,
+                        client=http_client,
+                        force=force,
+                        cookie_provider=_cookies,
+                    )
+        except ImageDownloadError as exc:
+            raise FetchPipelineError("image", "Failed to download image.") from exc
 
     persisted = False
     try:
@@ -279,17 +378,43 @@ async def run_fetch_pipeline(
             image=image,
             raw_snapshot_path=raw_snapshot.listing_json
             if raw_snapshot.listing_json.exists()
-            else None,
+            else existing_snapshot_path,
             fetched_at=datetime.now(UTC),
+            metadata_fetched_at=metadata_fetched_at,
+            image_downloaded_at=datetime.now(UTC) if image is not None else None,
+            status="complete",
+            last_error=None,
         )
-        session_factory = make_session_factory(settings.database_url)
         with session_factory.begin() as session:
             upsert_listing(session, write)
             persisted = True
     except FetchPipelineError:
         raise
     except Exception as exc:
-        raise FetchPipelineError("persistence", "Failed to persist listing.") from exc
+        failure = _sanitize_error("persistence", exc)
+        try:
+            with session_factory.begin() as session:
+                upsert_listing(
+                    session,
+                    ListingWrite(
+                        metadata=metadata,
+                        geo=geo,
+                        image=image,
+                        raw_snapshot_path=raw_snapshot.listing_json
+                        if raw_snapshot.listing_json.exists()
+                        else existing_snapshot_path,
+                        fetched_at=datetime.now(UTC),
+                        metadata_fetched_at=metadata_fetched_at,
+                        image_downloaded_at=datetime.now(UTC)
+                        if image is not None
+                        else None,
+                        status="failed",
+                        last_error=failure,
+                    ),
+                )
+        except Exception:
+            pass
+        raise FetchPipelineError("persistence", failure) from exc
 
     _validate_pipeline_result(
         listing_id=listing_id,

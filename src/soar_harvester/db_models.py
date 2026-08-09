@@ -72,6 +72,12 @@ class Listing(Base):
     image_size_bytes: Mapped[int | None] = mapped_column(BigInteger)
     image_sha256: Mapped[str | None] = mapped_column(Text)
     raw_snapshot_path: Mapped[str | None] = mapped_column(Text)
+    metadata_fetched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    image_downloaded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
     discovered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
