@@ -9,6 +9,13 @@ import httpx
 import typer
 
 from soar_harvester.db import check_database
+from soar_harvester.image_downloader import (
+    AssetSource,
+    ImageDownloadAuthError,
+    ImageDownloadError,
+    download_original_image,
+    resolve_original_asset_source,
+)
 from soar_harvester.inspect_browser import capture_response, with_persistent_context
 from soar_harvester.inspect_normalize import normalize_listing_id
 from soar_harvester.inspect_parse import (
@@ -228,3 +235,84 @@ def inspect_raw(value: str, json_output: bool = typer.Option(False, "--json")) -
     typer.echo(f"path: {output.get('path')}")
     metadata = output["metadata"]
     typer.echo(f"listing id: {metadata['listing_id']}")
+
+
+async def _browser_cookie_provider(settings: Any) -> dict[str, str]:
+    async def _handler(page: Any) -> dict[str, str]:
+        await page.goto(settings.soar_base_url, wait_until="networkidle")
+        cookies = await page.context.cookies()
+        return {cookie["name"]: cookie["value"] for cookie in cookies}
+
+    return await with_persistent_context(settings, _handler)
+
+
+@app.command("download")
+def download(value: str, force: bool = typer.Option(False, "--force")) -> None:
+    settings = get_settings()
+    logger = get_logger(command="download")
+    listing_id = normalize_listing_id(value)
+    logger.info("starting_download", listing_id=listing_id)
+
+    async def _download() -> dict[str, Any]:
+        source: AssetSource
+        try:
+            async with SoarClient(settings.soar_base_url) as client:
+                listing = await client.fetch_listing(listing_id)
+            source = resolve_original_asset_source(listing.raw_payload, listing_id)
+        except (
+            SoarListingNotFoundError,
+            SoarListingTimeoutError,
+            SoarListingResponseError,
+            SoarClientError,
+            httpx.HTTPError,
+        ):
+            source = resolve_original_asset_source({}, listing_id)
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            follow_redirects=True,
+        ) as http_client:
+            try:
+                asset = await download_original_image(
+                    settings=settings,
+                    listing_id=listing_id,
+                    asset_source=source,
+                    client=http_client,
+                    force=force,
+                )
+            except ImageDownloadAuthError:
+                cookies = await _browser_cookie_provider(settings)
+
+                async def _cookies() -> dict[str, str]:
+                    return cookies
+
+                asset = await download_original_image(
+                    settings=settings,
+                    listing_id=listing_id,
+                    asset_source=source,
+                    client=http_client,
+                    force=force,
+                    cookie_provider=_cookies,
+                )
+            except ImageDownloadError:
+                raise
+        return {
+            "listing_id": asset.listing_id,
+            "path": str(asset.path),
+            "mime": asset.mime_type,
+            "width": asset.width,
+            "height": asset.height,
+            "bytes": asset.bytes_written,
+            "sha256": asset.sha256,
+            "status": asset.status,
+        }
+
+    result = asyncio.run(_download())
+    typer.echo(f"listing id: {result['listing_id']}")
+    typer.echo(f"status: {result['status']}")
+    typer.echo(f"path: {result['path']}")
+    typer.echo(f"mime: {result['mime']}")
+    if result["width"] is not None and result["height"] is not None:
+        typer.echo(f"dimensions: {result['width']}x{result['height']}")
+    typer.echo(f"bytes: {result['bytes']}")
+    typer.echo(f"sha256: {result['sha256']}")

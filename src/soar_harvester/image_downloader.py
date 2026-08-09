@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+import hashlib
+import os
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from soar_harvester.settings import Settings
+
+_CHUNK_SIZE = 1024 * 1024
+
+
+class ImageDownloadError(RuntimeError):
+    pass
+
+
+class ImageDownloadNotFoundError(ImageDownloadError):
+    pass
+
+
+class ImageDownloadAuthError(ImageDownloadError):
+    pass
+
+
+class ImageDownloadResponseError(ImageDownloadError):
+    pass
+
+
+class ImageDownloadTimeoutError(ImageDownloadError):
+    pass
+
+
+@dataclass(slots=True, frozen=True)
+class AssetSource:
+    url: str
+    requires_auth: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class DownloadedImageAsset:
+    listing_id: str
+    path: Path
+    mime_type: str | None
+    bytes_written: int
+    sha256: str
+    width: int | None
+    height: int | None
+    status: str
+
+
+AuthCookieProvider = Callable[[], Awaitable[dict[str, str]]]
+
+
+def resolve_original_asset_source(
+    payload: dict[str, Any], listing_id: str
+) -> AssetSource:
+    for key in ("image_url", "original_image_url", "original_url", "url"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.startswith("http"):
+            return AssetSource(
+                url=value,
+                requires_auth=any(token in value for token in ("token=", "signature=")),
+            )
+    return AssetSource(
+        url=f"https://sp.soar.earth/listing-original/{listing_id}?subdomain=soar.earth",
+        requires_auth=False,
+    )
+
+
+def _guess_extension(mime_type: str) -> str | None:
+    mapping = {
+        "image/gif": "gif",
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+    }
+    return mapping.get(mime_type.lower())
+
+
+def _parse_dimensions(mime_type: str, prefix: bytes) -> tuple[int, int] | None:
+    if (
+        mime_type == "image/gif"
+        and len(prefix) >= 10
+        and prefix.startswith((b"GIF87a", b"GIF89a"))
+    ):
+        return (
+            int.from_bytes(prefix[6:8], "little"),
+            int.from_bytes(prefix[8:10], "little"),
+        )
+    if mime_type == "image/png" and len(prefix) >= 24 and prefix.startswith(
+        b"\x89PNG\r\n\x1a\n"
+    ):
+        return (
+            int.from_bytes(prefix[16:20], "big"),
+            int.from_bytes(prefix[20:24], "big"),
+        )
+    if mime_type in {"image/jpeg", "image/jpg"} and prefix.startswith(b"\xff\xd8"):
+        return _jpeg_dimensions(prefix)
+    if mime_type == "image/webp" and len(prefix) >= 30 and prefix.startswith(b"RIFF"):
+        return _webp_dimensions(prefix)
+    return None
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    i = 2
+    size = len(data)
+    while i + 9 < size:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB}:
+            height = int.from_bytes(data[i + 5 : i + 7], "big")
+            width = int.from_bytes(data[i + 7 : i + 9], "big")
+            return width, height
+        if marker == 0xD9:
+            break
+        if i + 4 > size:
+            break
+        segment_length = int.from_bytes(data[i + 2 : i + 4], "big")
+        if segment_length < 2:
+            break
+        i += 2 + segment_length
+    return None
+
+
+def _webp_dimensions(data: bytes) -> tuple[int, int] | None:
+    if data[8:12] != b"WEBP":
+        return None
+    chunk = data[12:16]
+    if chunk == b"VP8 " and len(data) >= 30:
+        width = int.from_bytes(data[26:28], "little") & 0x3FFF
+        height = int.from_bytes(data[24:26], "little") & 0x3FFF
+        return width, height
+    if chunk == b"VP8L" and len(data) >= 25:
+        b0, b1, b2, b3 = data[21:25]
+        width = 1 + (((b1 & 0x3F) << 8) | b0)
+        height = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+        return width, height
+    if chunk == b"VP8X" and len(data) >= 30:
+        width = 1 + int.from_bytes(data[24:27], "little")
+        height = 1 + int.from_bytes(data[27:30], "little")
+        return width, height
+    return None
+
+
+def _temp_path(final_path: Path) -> Path:
+    return final_path.with_name(final_path.name + ".part")
+
+
+async def _auth_headers_from_cookies(
+    cookie_provider: AuthCookieProvider | None,
+) -> dict[str, str]:
+    if cookie_provider is None:
+        return {}
+    cookies = await cookie_provider()
+    if not cookies:
+        return {}
+    header = "; ".join(f"{name}={value}" for name, value in cookies.items())
+    return {"cookie": header}
+
+
+async def _download_to_tempfile(
+    *,
+    client: httpx.AsyncClient,
+    url: str,
+    final_path: Path,
+    headers: dict[str, str] | None = None,
+) -> tuple[Path, str, int, str, tuple[int, int] | None]:
+    part_path = _temp_path(final_path)
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    total = 0
+    prefix = bytearray()
+    mime_type: str | None = None
+    success = False
+    try:
+        async with client.stream("GET", url, headers=headers) as response:
+            if response.status_code == 404:
+                raise ImageDownloadNotFoundError("Original image was not found.")
+            if response.status_code in {401, 403}:
+                raise ImageDownloadAuthError("Original image request was unauthorized.")
+            if response.is_error:
+                raise ImageDownloadResponseError(
+                    f"Original image request failed with HTTP {response.status_code}."
+                )
+            mime_type = (response.headers.get("content-type") or "").split(";", 1)[0]
+            mime_type = mime_type.strip().lower() or None
+            if mime_type is None or not mime_type.startswith("image/"):
+                raise ImageDownloadResponseError(
+                    "Original asset response was not an image."
+                )
+            with part_path.open("wb") as handle:
+                async for chunk in response.aiter_bytes(_CHUNK_SIZE):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    hasher.update(chunk)
+                    if len(prefix) < 65536:
+                        prefix.extend(chunk[: 65536 - len(prefix)])
+                    handle.write(chunk)
+        if total <= 0:
+            raise ImageDownloadResponseError("Original image response was empty.")
+        dimensions = _parse_dimensions(mime_type, bytes(prefix))
+        extension = _guess_extension(mime_type)
+        if extension is None:
+            raise ImageDownloadResponseError(
+                "Original image used an unsupported MIME type."
+            )
+        success = True
+        return part_path, extension, total, hasher.hexdigest(), dimensions
+    except httpx.TimeoutException as exc:
+        raise ImageDownloadTimeoutError("Original image request timed out.") from exc
+    except httpx.HTTPError as exc:
+        raise ImageDownloadError("Original image request failed.") from exc
+    finally:
+        if not success and part_path.exists():
+            part_path.unlink(missing_ok=True)
+
+
+async def _finalize_download(
+    *,
+    part_path: Path,
+    final_path: Path,
+    extension: str,
+) -> Path:
+    target = final_path.with_suffix(f".{extension}")
+    os.replace(part_path, target)
+    return target
+
+
+async def download_original_image(
+    *,
+    settings: Settings,
+    listing_id: str,
+    asset_source: AssetSource,
+    client: httpx.AsyncClient,
+    force: bool = False,
+    cookie_provider: AuthCookieProvider | None = None,
+) -> DownloadedImageAsset:
+    target_dir = Path(settings.data_dir) / "images" / listing_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(target_dir.glob("original.*"))
+    if existing and not force:
+        path = existing[0]
+        return DownloadedImageAsset(
+            listing_id=listing_id,
+            path=path,
+            mime_type=None,
+            bytes_written=path.stat().st_size,
+            sha256="",
+            width=None,
+            height=None,
+            status="skipped",
+        )
+
+    base_path = target_dir / "original"
+    part_path: Path | None = None
+    try:
+        headers = await _auth_headers_from_cookies(cookie_provider)
+        part_path, extension, total, digest, dimensions = await _download_to_tempfile(
+            client=client,
+            url=asset_source.url,
+            final_path=base_path,
+            headers=headers or None,
+        )
+        final_path = await _finalize_download(
+            part_path=part_path,
+            final_path=base_path,
+            extension=extension,
+        )
+        mime_type = {
+            "gif": "image/gif",
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "webp": "image/webp",
+        }.get(extension)
+        return DownloadedImageAsset(
+            listing_id=listing_id,
+            path=final_path,
+            mime_type=mime_type,
+            bytes_written=total,
+            sha256=digest,
+            width=None if dimensions is None else dimensions[0],
+            height=None if dimensions is None else dimensions[1],
+            status="downloaded",
+        )
+    finally:
+        if part_path is not None and part_path.exists():
+            part_path.unlink(missing_ok=True)
