@@ -207,3 +207,51 @@ def test_inspect_browser_fallback_when_api_fails(
     assert result.exit_code == 0
     assert '"path": "browser"' in result.stdout
     assert calls == ["api", "browser"]
+
+
+def test_inspect_save_raw_writes_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    saved: dict[str, Any] = {}
+
+    class FakeResult:
+        def __init__(self) -> None:
+            self.observation = parse_listing_payload(
+                listing_id="142107",
+                payload={"uploader": "api-user"},
+                source="api/network",
+            )
+            self.raw_payload = {
+                "uploader": "api-user",
+                "image_url": "https://cdn.example/listing-original/142107?token=secret",
+            }
+            self.source = "api"
+
+    class FakeClient:
+        def __init__(self, base_url: str) -> None:
+            self.base_url = base_url
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        async def fetch_listing(self, listing_id: str) -> FakeResult:
+            return FakeResult()
+
+    def fake_save_raw_snapshot(**kwargs: Any) -> None:
+        saved.update(kwargs)
+
+    monkeypatch.setenv("SOAR_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "SoarClient", FakeClient)
+    monkeypatch.setattr(cli, "save_raw_snapshot", fake_save_raw_snapshot)
+    runner = CliRunner()
+    result = runner.invoke(cli.app, ["inspect", "142107", "--save-raw", "--json"])
+
+    assert result.exit_code == 0
+    assert Path(saved["data_dir"]) == tmp_path
+    assert saved["listing_id"] == "142107"
+    assert saved["acquisition_path"] == "api"
+    assert "token=secret" in saved["payload"]["image_url"]

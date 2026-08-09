@@ -11,8 +11,13 @@ import typer
 from soar_harvester.db import check_database
 from soar_harvester.inspect_browser import capture_response, with_persistent_context
 from soar_harvester.inspect_normalize import normalize_listing_id
-from soar_harvester.inspect_parse import observation_to_json, parse_listing_observation
+from soar_harvester.inspect_parse import (
+    observation_to_json,
+    parse_listing_observation,
+    parse_listing_payload,
+)
 from soar_harvester.logging import configure_logging, get_logger
+from soar_harvester.raw_snapshot import load_raw_snapshot, save_raw_snapshot
 from soar_harvester.settings import get_settings
 from soar_harvester.soar_client import (
     SoarClient,
@@ -65,12 +70,12 @@ def login() -> None:
     asyncio.run(_login())
 
 
-@app.command("inspect")
-def inspect(value: str, json_output: bool = typer.Option(False, "--json")) -> None:
-    settings = get_settings()
-    logger = get_logger(command="inspect")
-    listing_id = normalize_listing_id(value)
-
+def _inspect_listing(
+    *,
+    settings: Any,
+    listing_id: str,
+    save_raw: bool,
+) -> dict[str, object]:
     async def _inspect() -> dict[str, object]:
         async def _inspect_with_browser() -> dict[str, object]:
             responses: list[dict[str, object]] = []
@@ -139,14 +144,41 @@ def inspect(value: str, json_output: bool = typer.Option(False, "--json")) -> No
         ):
             return await _inspect_with_browser()
 
+        if save_raw:
+            save_raw_snapshot(
+                data_dir=settings.data_dir,
+                listing_id=listing_id,
+                payload=result.raw_payload,
+                source_url=f"{settings.soar_base_url.rstrip('/')}/v1/listings/{listing_id}",
+                acquisition_path="api",
+            )
+
         output = observation_to_json(result.observation)
         output["path"] = result.source
         return output
 
+    return asyncio.run(_inspect())
+
+
+@app.command("inspect")
+def inspect(
+    value: str,
+    json_output: bool = typer.Option(False, "--json"),
+    save_raw: bool = typer.Option(False, "--save-raw"),
+) -> None:
+    settings = get_settings()
+    logger = get_logger(command="inspect")
+    listing_id = normalize_listing_id(value)
     logger.info("starting_inspect", listing_id=listing_id)
-    observation = asyncio.run(_inspect())
+    observation = _inspect_listing(
+        settings=settings,
+        listing_id=listing_id,
+        save_raw=save_raw,
+    )
     if json_output:
-        typer.echo(json.dumps(observation, ensure_ascii=True))
+        typer.echo(
+            json.dumps(observation, ensure_ascii=False, indent=2, sort_keys=True)
+        )
         return
     typer.echo(f"path: {observation.get('path')}")
     typer.echo(f"listing id: {observation['listing_id']}")
@@ -165,3 +197,26 @@ def inspect(value: str, json_output: bool = typer.Option(False, "--json")) -> No
             typer.echo(f"{key}: {raw_value.get('value')} ({raw_value.get('source')})")
         else:
             typer.echo(f"{key}: {raw_value}")
+
+
+@app.command("inspect-raw")
+def inspect_raw(value: str, json_output: bool = typer.Option(False, "--json")) -> None:
+    settings = get_settings()
+    logger = get_logger(command="inspect-raw")
+    listing_id = normalize_listing_id(value)
+    logger.info("starting_inspect_raw", listing_id=listing_id)
+    payload = load_raw_snapshot(settings.data_dir, listing_id)
+    observation = parse_listing_payload(
+        listing_id=listing_id,
+        payload=payload,
+        source="api/network",
+    )
+    output = observation_to_json(observation)
+    output["path"] = "raw-snapshot"
+    if json_output:
+        typer.echo(
+            json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True)
+        )
+        return
+    typer.echo(f"path: {output.get('path')}")
+    typer.echo(f"listing id: {output['listing_id']}")

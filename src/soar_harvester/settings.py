@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO")
     soar_base_url: str = Field(default="https://beta.soar.earth")
     playwright_profile_dir: str = Field(default=".soar-playwright-profile")
+    data_dir: str = Field(default="data")
     headless: bool = Field(default=True)
 
 

@@ -12,3 +12,4 @@ def test_help_shows_db_check() -> None:
     assert "db-check" in result.output
     assert "login" in result.output
     assert "inspect" in result.output
+    assert "inspect-raw" in result.output
