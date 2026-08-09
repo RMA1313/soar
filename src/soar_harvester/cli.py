@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import typer
 
 from soar_harvester.db import check_database
@@ -13,6 +14,14 @@ from soar_harvester.inspect_normalize import normalize_listing_id
 from soar_harvester.inspect_parse import observation_to_json, parse_listing_observation
 from soar_harvester.logging import configure_logging, get_logger
 from soar_harvester.settings import get_settings
+from soar_harvester.soar_client import (
+    SoarClient,
+    SoarClientError,
+    SoarListingAuthError,
+    SoarListingNotFoundError,
+    SoarListingResponseError,
+    SoarListingTimeoutError,
+)
 
 app = typer.Typer(help="Soar Atlas harvester utilities.")
 
@@ -63,61 +72,83 @@ def inspect(value: str, json_output: bool = typer.Option(False, "--json")) -> No
     listing_id = normalize_listing_id(value)
 
     async def _inspect() -> dict[str, object]:
-        responses: list[dict[str, object]] = []
+        async def _inspect_with_browser() -> dict[str, object]:
+            responses: list[dict[str, object]] = []
 
-        async def _handler(page: Any) -> dict[str, object]:
-            async def _on_response(response: Any) -> None:
-                captured = await capture_response(response)
-                responses.append(
-                    {
-                        "url": captured.url,
-                        "status": captured.status,
-                        "headers": captured.headers,
-                        "json": captured.json,
-                        "content_type": captured.content_type,
-                    }
+            async def _handler(page: Any) -> dict[str, object]:
+                async def _on_response(response: Any) -> None:
+                    captured = await capture_response(response)
+                    responses.append(
+                        {
+                            "url": captured.url,
+                            "status": captured.status,
+                            "headers": captured.headers,
+                            "json": captured.json,
+                            "content_type": captured.content_type,
+                        }
+                    )
+
+                page.on("response", _on_response)
+                target_url = f"{settings.soar_base_url.rstrip('/')}/maps/{listing_id}"
+                await page.goto(target_url, wait_until="domcontentloaded")
+                await page.wait_for_event(
+                    "response",
+                    predicate=lambda response: (
+                        f"/v1/listings/{listing_id}" in response.url
+                        and response.request.resource_type in {"fetch", "xhr"}
+                    ),
+                    timeout=30000,
                 )
+                observation = parse_listing_observation(
+                    listing_id=listing_id,
+                    responses=responses,
+                    dom_html=await page.content(),
+                    runtime=await page.evaluate(
+                        """() => ({
+                            canonical_url:
+                                document.querySelector('link[rel="canonical"]')?.href
+                                ?? null,
+                            title: document.title || null,
+                            description:
+                                document.querySelector('meta[name="description"]')?.content
+                                ?? null,
+                            leaflet:
+                                window.__LEAFLET_STATE__ ??
+                                window.__leaflet_state__ ??
+                                null,
+                        })"""
+                    ),
+                )
+                output = observation_to_json(observation)
+                output["path"] = "browser"
+                return output
 
-            page.on("response", _on_response)
-            target_url = f"{settings.soar_base_url.rstrip('/')}/maps/{listing_id}"
-            await page.goto(target_url, wait_until="domcontentloaded")
-            await page.wait_for_event(
-                "response",
-                predicate=lambda response: (
-                    f"/v1/listings/{listing_id}" in response.url
-                    and response.request.resource_type in {"fetch", "xhr"}
-                ),
-                timeout=30000,
-            )
-            observation = parse_listing_observation(
-                listing_id=listing_id,
-                responses=responses,
-                dom_html=await page.content(),
-                runtime=await page.evaluate(
-                    """() => ({
-                        canonical_url:
-                            document.querySelector('link[rel="canonical"]')?.href
-                            ?? null,
-                        title: document.title || null,
-                        description:
-                            document.querySelector('meta[name="description"]')?.content
-                            ?? null,
-                        leaflet:
-                            window.__LEAFLET_STATE__ ??
-                            window.__leaflet_state__ ??
-                            null,
-                    })"""
-                ),
-            )
-            return observation_to_json(observation)
+            return await with_persistent_context(settings, _handler)
 
-        return await with_persistent_context(settings, _handler)
+        try:
+            async with SoarClient(settings.soar_base_url) as client:
+                result = await client.fetch_listing(listing_id)
+        except SoarListingNotFoundError:
+            raise
+        except (
+            SoarListingAuthError,
+            SoarListingTimeoutError,
+            SoarListingResponseError,
+            SoarClientError,
+            httpx.HTTPError,
+        ):
+            return await _inspect_with_browser()
+
+        output = observation_to_json(result.observation)
+        output["path"] = result.source
+        return output
 
     logger.info("starting_inspect", listing_id=listing_id)
     observation = asyncio.run(_inspect())
     if json_output:
         typer.echo(json.dumps(observation, ensure_ascii=True))
         return
+    typer.echo(f"path: {observation.get('path')}")
     typer.echo(f"listing id: {observation['listing_id']}")
     for key in (
         "canonical_url",

@@ -4,7 +4,7 @@ import json
 from collections.abc import Iterable
 from dataclasses import asdict
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Literal
 
 from soar_harvester.inspect_models import FieldValue, ListingObservation
 from soar_harvester.inspect_redact import redact_url
@@ -59,6 +59,93 @@ def _epoch_to_iso(value: Any) -> str | None:
     if isinstance(value, str) and value:
         return value
     return None
+
+
+def _extract_text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _coerce_raw_payload(payload: Any) -> dict[str, Any] | None:
+    return payload if isinstance(payload, dict) else None
+
+
+def parse_listing_payload(
+    *,
+    listing_id: str,
+    payload: dict[str, Any],
+    source: Literal["api/network", "dom", "leaflet/runtime"],
+) -> ListingObservation:
+    fields: dict[str, FieldValue | None] = {
+        "uploader": None,
+        "tags": None,
+        "available_dates": None,
+        "original_image_url": None,
+        "geographic_data": None,
+    }
+    metadata = _coerce_raw_payload(payload.get("metadata"))
+    if metadata is not None:
+        payload = {**payload, **metadata}
+
+    uploader = _extract_text(payload.get("uploader")) or _extract_text(
+        payload.get("username")
+    ) or _extract_text(payload.get("userName"))
+    if uploader is not None:
+        fields["uploader"] = FieldValue(uploader, source)
+
+    tags = payload.get("tags")
+    if isinstance(tags, list):
+        fields["tags"] = FieldValue(tags, source)
+
+    dates = payload.get("available_dates") or payload.get("dates")
+    if isinstance(dates, list):
+        fields["available_dates"] = FieldValue(dates, source)
+    else:
+        created = _epoch_to_iso(payload.get("created")) or _epoch_to_iso(
+            payload.get("createdAt")
+        )
+        updated = _epoch_to_iso(payload.get("updatedAt"))
+        if created is not None or updated is not None:
+            fields["available_dates"] = FieldValue(
+                [value for value in (created, updated) if value is not None],
+                source,
+            )
+
+    image_url = _extract_text(payload.get("original_image_url")) or _extract_text(
+        payload.get("image_url")
+    )
+    if image_url is not None:
+        fields["original_image_url"] = FieldValue(
+            redact_url(image_url),
+            source,
+            "redacted",
+        )
+    else:
+        listing_url = _extract_text(payload.get("url"))
+        if listing_url is not None and "listing-original/" in listing_url:
+            fields["original_image_url"] = FieldValue(
+                redact_url(listing_url),
+                source,
+                "redacted",
+            )
+
+    geo = payload.get("geometry") or payload.get("geojson") or payload.get("location")
+    if geo is None:
+        geo = payload.get("geometryGeoJson") or payload.get("geometryWKT")
+    if isinstance(geo, str):
+        parsed_geo = _load_json_text(geo)
+        if parsed_geo is not None:
+            geo = parsed_geo
+    if geo is not None:
+        fields["geographic_data"] = FieldValue(geo, source)
+
+    return ListingObservation(
+        listing_id=listing_id,
+        uploader=fields["uploader"],
+        tags=fields["tags"],
+        available_dates=fields["available_dates"],
+        original_image_url=fields["original_image_url"],
+        geographic_data=fields["geographic_data"],
+    )
 
 
 def parse_listing_observation(
@@ -118,70 +205,25 @@ def parse_listing_observation(
     }
     fallback_original_image_url: str | None = None
     for payload in payloads:
-        metadata = _load_json_text(payload.get("metadata"))
-        if metadata is not None:
-            payload = {**payload, **metadata}
         if fields["uploader"] is None:
-            uploader = (
-                payload.get("uploader")
-                or payload.get("username")
-                or payload.get("userName")
+            observation = parse_listing_payload(
+                listing_id=listing_id, payload=payload, source="api/network"
             )
-            if isinstance(uploader, str) and uploader:
-                fields["uploader"] = FieldValue(uploader, "api/network")
-        if fields["tags"] is None:
-            tags = payload.get("tags")
-            if isinstance(tags, list):
-                fields["tags"] = FieldValue(tags, "api/network")
-        if fields["available_dates"] is None:
-            dates = payload.get("available_dates") or payload.get("dates")
-            if isinstance(dates, list):
-                fields["available_dates"] = FieldValue(dates, "api/network")
-            else:
-                created = _epoch_to_iso(payload.get("created")) or _epoch_to_iso(
-                    payload.get("createdAt")
-                )
-                updated = _epoch_to_iso(payload.get("updatedAt"))
-                if created is not None or updated is not None:
-                    fields["available_dates"] = FieldValue(
-                        [value for value in (created, updated) if value is not None],
-                        "api/network",
-                    )
-        if fields["original_image_url"] is None:
-            image_url = (
-                payload.get("original_image_url")
-                or payload.get("image_url")
+            fields["uploader"] = observation.uploader
+            fields["tags"] = observation.tags
+            fields["available_dates"] = observation.available_dates
+            fields["original_image_url"] = observation.original_image_url
+            fields["geographic_data"] = observation.geographic_data
+            preview_url = payload.get("previewUrl")
+            if isinstance(preview_url, str) and preview_url:
+                fallback_original_image_url = preview_url
+        else:
+            observation = parse_listing_payload(
+                listing_id=listing_id, payload=payload, source="api/network"
             )
-            if isinstance(image_url, str) and image_url:
-                fields["original_image_url"] = FieldValue(
-                    redact_url(image_url),
-                    "api/network",
-                    "redacted",
-                )
-            elif fallback_original_image_url is None:
-                preview_url = payload.get("previewUrl")
-                if isinstance(preview_url, str) and preview_url:
-                    fallback_original_image_url = preview_url
-        if fields["original_image_url"] is None:
-            listing_url = payload.get("url")
-            if isinstance(listing_url, str) and "listing-original/" in listing_url:
-                fields["original_image_url"] = FieldValue(
-                    redact_url(listing_url),
-                    "api/network",
-                    "redacted",
-                )
-        if fields["geographic_data"] is None:
-            geo = payload.get("geometry") or payload.get("geojson") or payload.get(
-                "location"
-            )
-            if geo is None:
-                geo = payload.get("geometryGeoJson") or payload.get("geometryWKT")
-            if geo is not None:
-                if isinstance(geo, str):
-                    parsed_geo = _load_json_text(geo)
-                    if parsed_geo is not None:
-                        geo = parsed_geo
-                fields["geographic_data"] = FieldValue(geo, "api/network")
+            for name in fields:
+                if fields[name] is None:
+                    fields[name] = getattr(observation, name)
 
     if fields["geographic_data"] is None:
         leaflet_state = runtime.get("leaflet")

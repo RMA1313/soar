@@ -1,0 +1,12 @@
+{
+  "id": "142107",
+  "title": "Sanitized listing",
+  "uploader": "example-user",
+  "tags": ["forest", "snow"],
+  "dates": ["2024-01-01"],
+  "image_url": "https://sp.soar.earth/listing-original/142107?subdomain=soar.earth&token=<redacted>",
+  "geometry": {
+    "type": "Point",
+    "coordinates": [51.4, 35.7]
+  }
+}

@@ -26,3 +26,9 @@ class ListingObservation:
     geographic_data: FieldValue | None = None
     raw_sources: list[dict[str, Any]] = field(default_factory=list)
 
+
+@dataclass(slots=True)
+class SoarListingResult:
+    observation: ListingObservation
+    raw_payload: dict[str, Any]
+    source: Literal["api", "browser"]
