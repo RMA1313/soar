@@ -52,6 +52,43 @@ class DownloadedImageAsset:
     status: str
 
 
+def inspect_downloaded_image(
+    data_dir: str | Path, listing_id: str
+) -> DownloadedImageAsset | None:
+    image_dir = Path(data_dir) / "images" / listing_id
+    matches = sorted(image_dir.glob("original.*"))
+    if not matches:
+        return None
+    path = matches[0]
+    mime_type = {
+        ".gif": "image/gif",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(path.suffix.lower())
+    hasher = hashlib.sha256()
+    prefix = bytearray()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK_SIZE):
+            hasher.update(chunk)
+            if len(prefix) < 65536:
+                prefix.extend(chunk[: 65536 - len(prefix)])
+    dimensions = (
+        None if mime_type is None else _parse_dimensions(mime_type, bytes(prefix))
+    )
+    return DownloadedImageAsset(
+        listing_id=listing_id,
+        path=path,
+        mime_type=mime_type,
+        bytes_written=path.stat().st_size,
+        sha256=hasher.hexdigest(),
+        width=None if dimensions is None else dimensions[0],
+        height=None if dimensions is None else dimensions[1],
+        status="existing",
+    )
+
+
 AuthCookieProvider = Callable[[], Awaitable[dict[str, str]]]
 
 
@@ -92,8 +129,10 @@ def _parse_dimensions(mime_type: str, prefix: bytes) -> tuple[int, int] | None:
             int.from_bytes(prefix[6:8], "little"),
             int.from_bytes(prefix[8:10], "little"),
         )
-    if mime_type == "image/png" and len(prefix) >= 24 and prefix.startswith(
-        b"\x89PNG\r\n\x1a\n"
+    if (
+        mime_type == "image/png"
+        and len(prefix) >= 24
+        and prefix.startswith(b"\x89PNG\r\n\x1a\n")
     ):
         return (
             int.from_bytes(prefix[16:20], "big"),

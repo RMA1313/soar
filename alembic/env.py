@@ -5,6 +5,7 @@ from logging.config import fileConfig
 from sqlalchemy import engine_from_config, pool
 
 from alembic import context
+from soar_harvester import db_models  # noqa: F401
 from soar_harvester.db import Base
 from soar_harvester.settings import get_settings
 

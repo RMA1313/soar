@@ -18,5 +18,10 @@ def test_database_check_and_postgis(database_url: str) -> None:
     assert "PostGIS" in details or "postgis" in details.lower()
 
     engine = make_engine(database_url)
-    with engine.connect() as connection:
-        assert connection.execute(text("SELECT postgis_full_version()")).scalar_one()
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT postgis_full_version()")
+            ).scalar_one()
+    finally:
+        engine.dispose()

@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from soar_harvester.db_models import Listing
+from soar_harvester.image_downloader import DownloadedImageAsset
+from soar_harvester.inspect_models import NormalizedGeoModel, NormalizedListingMetadata
+from soar_harvester.inspect_redact import redact_url
+
+
+@dataclass(slots=True, frozen=True)
+class ListingWrite:
+    metadata: NormalizedListingMetadata
+    geo: NormalizedGeoModel | None = None
+    image: DownloadedImageAsset | None = None
+    raw_snapshot_path: Path | None = None
+    fetched_at: datetime | None = None
+    checked_at: datetime | None = None
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _utc_iso(value: datetime) -> str:
+    normalized = _utc(value)
+    assert normalized is not None
+    return normalized.isoformat()
+
+
+def _safe_url(value: str) -> str:
+    split = urlsplit(redact_url(value))
+    safe_query = urlencode(
+        [
+            (key, item)
+            for key, item in parse_qsl(split.query, keep_blank_values=True)
+            if item != "<redacted>"
+        ]
+    )
+    return urlunsplit(
+        (split.scheme, split.netloc, split.path, safe_query, split.fragment)
+    )
+
+
+def listing_values(item: ListingWrite) -> dict[str, Any]:
+    now = _utc(item.checked_at) or datetime.now(UTC)
+    metadata = item.metadata
+    geo = item.geo
+    bounds = geo.bounds if geo else None
+    center = geo.center if geo else None
+    image = item.image
+    return {
+        "source": "soar",
+        "source_id": metadata.listing_id,
+        "canonical_url": (
+            _safe_url(metadata.canonical_url) if metadata.canonical_url else None
+        ),
+        "title": metadata.title,
+        "description": metadata.description,
+        "uploader_name": metadata.uploader_name,
+        "uploader_id": metadata.uploader_id,
+        "tags": metadata.tags or None,
+        "imagery_date": _utc(metadata.imagery_date),
+        "published_at": _utc(metadata.published_at),
+        "uploaded_at": _utc(metadata.uploaded_at),
+        "source_dates": {
+            key: _utc_iso(value) for key, value in metadata.source_dates.items()
+        }
+        or None,
+        "center": (
+            None if center is None else f"POINT({center['lon']} {center['lat']})"
+        ),
+        "footprint": None
+        if geo is None or geo.footprint is None
+        else json.dumps(geo.footprint),
+        "north": None if bounds is None else bounds["ne"]["lat"],
+        "south": None if bounds is None else bounds["sw"]["lat"],
+        "east": None if bounds is None else bounds["ne"]["lon"],
+        "west": None if bounds is None else bounds["sw"]["lon"],
+        "geo_source": None if geo is None else geo.geo_source,
+        "geo_confidence": None if geo is None else geo.geo_confidence,
+        "image_path": None if image is None else str(image.path),
+        "image_mime": None if image is None else image.mime_type,
+        "image_width": None if image is None else image.width,
+        "image_height": None if image is None else image.height,
+        "image_size_bytes": None if image is None else image.bytes_written,
+        "image_sha256": None if image is None else image.sha256 or None,
+        "raw_snapshot_path": (
+            None if item.raw_snapshot_path is None else str(item.raw_snapshot_path)
+        ),
+        "discovered_at": now,
+        "fetched_at": _utc(item.fetched_at),
+        "last_checked_at": now,
+        "status": "active",
+        "last_error": None,
+    }
+
+
+def upsert_listing(session: Session, item: ListingWrite) -> Listing:
+    values = listing_values(item)
+    center_wkt = values.pop("center")
+    footprint_json = values.pop("footprint")
+    statement = insert(Listing).values(
+        **values,
+        center=(
+            None
+            if center_wkt is None
+            else func.ST_GeomFromText(center_wkt, 4326)
+        ),
+        footprint=(
+            None
+            if footprint_json is None
+            else func.ST_SetSRID(func.ST_GeomFromGeoJSON(footprint_json), 4326)
+        ),
+    )
+    excluded = statement.excluded
+    preserve_when_missing = {
+        column.name: func.coalesce(getattr(excluded, column.name), column)
+        for column in Listing.__table__.columns
+        if column.name
+        not in {
+            "id",
+            "source",
+            "source_id",
+            "discovered_at",
+            "last_checked_at",
+            "status",
+            "last_error",
+        }
+    }
+    upsert_statement = statement.on_conflict_do_update(
+        constraint="uq_listings_source_source_id",
+        set_={
+            **preserve_when_missing,
+            "last_checked_at": excluded.last_checked_at,
+            "status": excluded.status,
+            "last_error": excluded.last_error,
+        },
+    ).returning(Listing)
+    return session.scalars(upsert_statement).one()
+
+
+def get_listing(session: Session, source_id: str) -> dict[str, Any] | None:
+    row = (
+        session.execute(
+            select(
+                *[
+                    column
+                    for column in Listing.__table__.columns
+                    if column.name not in {"center", "footprint"}
+                ],
+                func.ST_AsGeoJSON(Listing.center).label("center"),
+                func.ST_AsGeoJSON(Listing.footprint).label("footprint"),
+            ).where(
+                Listing.source == "soar",
+                Listing.source_id == source_id,
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    result = dict(row)
+    for key in ("center", "footprint"):
+        if result[key] is not None:
+            result[key] = json.loads(result[key])
+    return result

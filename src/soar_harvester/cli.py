@@ -2,21 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import typer
 
-from soar_harvester.db import check_database
+from soar_harvester.db import check_database, make_session_factory
 from soar_harvester.image_downloader import (
     AssetSource,
     ImageDownloadAuthError,
     ImageDownloadError,
     download_original_image,
+    inspect_downloaded_image,
     resolve_original_asset_source,
 )
 from soar_harvester.inspect_browser import capture_response, with_persistent_context
+from soar_harvester.inspect_models import NormalizedGeoModel, NormalizedListingMetadata
 from soar_harvester.inspect_normalize import normalize_listing_id
 from soar_harvester.inspect_parse import (
     observation_to_json,
@@ -24,7 +27,12 @@ from soar_harvester.inspect_parse import (
     parse_listing_payload,
 )
 from soar_harvester.logging import configure_logging, get_logger
-from soar_harvester.raw_snapshot import load_raw_snapshot, save_raw_snapshot
+from soar_harvester.persistence import ListingWrite, get_listing, upsert_listing
+from soar_harvester.raw_snapshot import (
+    listing_snapshot_paths,
+    load_raw_snapshot,
+    save_raw_snapshot,
+)
 from soar_harvester.settings import get_settings
 from soar_harvester.soar_client import (
     SoarClient,
@@ -228,13 +236,74 @@ def inspect_raw(value: str, json_output: bool = typer.Option(False, "--json")) -
     output = observation_to_json(observation)
     output["path"] = "raw-snapshot"
     if json_output:
-        typer.echo(
-            json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True)
-        )
+        typer.echo(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
         return
     typer.echo(f"path: {output.get('path')}")
     metadata = output["metadata"]
     typer.echo(f"listing id: {metadata['listing_id']}")
+
+
+@app.command("persist")
+def persist(value: str, json_output: bool = typer.Option(False, "--json")) -> None:
+    settings = get_settings()
+    listing_id = normalize_listing_id(value)
+    observation = _inspect_listing(
+        settings=settings,
+        listing_id=listing_id,
+        save_raw=True,
+    )
+    snapshot = listing_snapshot_paths(settings.data_dir, listing_id).listing_json
+    write = ListingWrite(
+        metadata=NormalizedListingMetadata.model_validate(observation["metadata"]),
+        geo=(
+            None
+            if observation.get("geo") is None
+            else NormalizedGeoModel.model_validate(observation["geo"])
+        ),
+        image=inspect_downloaded_image(settings.data_dir, listing_id),
+        raw_snapshot_path=snapshot if snapshot.exists() else None,
+        fetched_at=datetime.now(UTC),
+    )
+    session_factory = make_session_factory(settings.database_url)
+    with session_factory.begin() as session:
+        listing = upsert_listing(session, write)
+        result = {
+            "source": listing.source,
+            "source_id": listing.source_id,
+            "status": listing.status,
+        }
+    if json_output:
+        typer.echo(json.dumps(result, sort_keys=True))
+        return
+    typer.echo(f"persisted: {result['source']}/{result['source_id']}")
+    typer.echo(f"status: {result['status']}")
+
+
+@app.command("show")
+def show(value: str, json_output: bool = typer.Option(False, "--json")) -> None:
+    settings = get_settings()
+    listing_id = normalize_listing_id(value)
+    session_factory = make_session_factory(settings.database_url)
+    with session_factory() as session:
+        result = get_listing(session, listing_id)
+    if result is None:
+        typer.echo(f"Listing {listing_id} is not persisted.", err=True)
+        raise typer.Exit(code=1)
+    if json_output:
+        typer.echo(
+            json.dumps(
+                result,
+                default=str,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return
+    typer.echo(f"listing id: {result['source_id']}")
+    typer.echo(f"title: {result['title']}")
+    typer.echo(f"status: {result['status']}")
+    typer.echo(f"image_path: {result['image_path']}")
 
 
 async def _browser_cookie_provider(settings: Any) -> dict[str, str]:

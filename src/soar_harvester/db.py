@@ -25,7 +25,12 @@ def make_session_factory(database_url: str | None = None) -> sessionmaker[Sessio
 
 def check_database(database_url: str | None = None) -> tuple[bool, str]:
     engine = make_engine(database_url)
-    with engine.connect() as connection:
-        version = connection.execute(text("SELECT version()")).scalar_one()
-        postgis = connection.execute(text("SELECT postgis_full_version()")).scalar_one()
-    return True, f"{version} | {postgis}"
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(text("SELECT version()")).scalar_one()
+            postgis = connection.execute(
+                text("SELECT postgis_full_version()")
+            ).scalar_one()
+        return True, f"{version} | {postgis}"
+    finally:
+        engine.dispose()
