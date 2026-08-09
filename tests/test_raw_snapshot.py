@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from soar_harvester.cli import app
+from soar_harvester.inspect_parse import parse_listing_payload
 from soar_harvester.raw_snapshot import load_raw_snapshot, save_raw_snapshot
 
 
@@ -146,3 +147,33 @@ def test_inspect_raw_uses_saved_snapshot(
     assert '"listing_id": "142107"' in result.output
     assert '"path": "raw-snapshot"' in result.output
     assert '"saved-user"' in result.output
+
+
+def test_raw_snapshot_normalizes_like_api_payload(tmp_path: Path) -> None:
+    payload = {
+        "id": "142107",
+        "uploader": "saved-user",
+        "tags": ["forest", "forest"],
+        "createdAt": "2024-01-01T00:00:00Z",
+        "image_url": "https://cdn.example/listing-original/142107?token=secret",
+    }
+    save_raw_snapshot(
+        data_dir=tmp_path,
+        listing_id="142107",
+        payload=payload,
+        source_url="https://api.example/v1/listings/142107",
+        acquisition_path="api",
+        fetched_at="2026-08-09T00:00:00Z",
+    )
+    raw_payload = load_raw_snapshot(tmp_path, "142107")
+    api_record = parse_listing_payload(
+        listing_id="142107",
+        payload=payload,
+        source="api/network",
+    )
+    raw_record = parse_listing_payload(
+        listing_id="142107",
+        payload=raw_payload,
+        source="api/network",
+    )
+    assert api_record.metadata == raw_record.metadata

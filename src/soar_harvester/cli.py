@@ -75,10 +75,10 @@ def _inspect_listing(
     settings: Any,
     listing_id: str,
     save_raw: bool,
-) -> dict[str, object]:
-    async def _inspect() -> dict[str, object]:
-        async def _inspect_with_browser() -> dict[str, object]:
-            responses: list[dict[str, object]] = []
+) -> dict[str, Any]:
+    async def _inspect() -> dict[str, Any]:
+        async def _inspect_with_browser() -> dict[str, Any]:
+            responses: list[dict[str, Any]] = []
 
             async def _handler(page: Any) -> dict[str, object]:
                 async def _on_response(response: Any) -> None:
@@ -180,23 +180,21 @@ def inspect(
             json.dumps(observation, ensure_ascii=False, indent=2, sort_keys=True)
         )
         return
-    typer.echo(f"path: {observation.get('path')}")
-    typer.echo(f"listing id: {observation['listing_id']}")
+        typer.echo(f"path: {observation.get('path')}")
+    metadata = observation["metadata"]
+    typer.echo(f"listing id: {metadata['listing_id']}")
     for key in (
         "canonical_url",
         "title",
         "description",
-        "uploader",
+        "uploader_name",
+        "uploader_id",
         "tags",
-        "available_dates",
-        "original_image_url",
-        "geographic_data",
+        "imagery_date",
+        "published_at",
+        "uploaded_at",
     ):
-        raw_value: Any = observation.get(key)
-        if isinstance(raw_value, dict):
-            typer.echo(f"{key}: {raw_value.get('value')} ({raw_value.get('source')})")
-        else:
-            typer.echo(f"{key}: {raw_value}")
+        typer.echo(f"{key}: {metadata.get(key)}")
 
 
 @app.command("inspect-raw")
@@ -219,4 +217,5 @@ def inspect_raw(value: str, json_output: bool = typer.Option(False, "--json")) -
         )
         return
     typer.echo(f"path: {output.get('path')}")
-    typer.echo(f"listing id: {output['listing_id']}")
+    metadata = output["metadata"]
+    typer.echo(f"listing id: {metadata['listing_id']}")

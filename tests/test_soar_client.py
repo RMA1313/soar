@@ -47,8 +47,8 @@ async def test_soar_client_success() -> None:
 
     assert result.source == "api"
     assert result.raw_payload["id"] == "142107"
-    assert result.observation.uploader is not None
-    assert result.observation.original_image_url is not None
+    assert result.observation.metadata.uploader_name == "example-user"
+    assert result.observation.metadata.canonical_url is not None
 
 
 @pytest.mark.asyncio
@@ -127,12 +127,54 @@ def test_parse_sanitized_fixture_normalizes_listing() -> None:
     observation = parse_listing_payload(
         listing_id="142107", payload=payload, source="api/network"
     )
-    assert observation.uploader is not None
-    assert observation.uploader.value == "example-user"
-    assert observation.tags is not None
-    assert observation.tags.value == ["forest", "snow"]
-    assert observation.original_image_url is not None
-    assert "token=%3Credacted%3E" in observation.original_image_url.value
+    assert observation.metadata.uploader_name == "example-user"
+    assert observation.metadata.tags == ["forest", "snow"]
+    assert observation.metadata.canonical_url is not None
+    assert "token=%3Credacted%3E" in observation.metadata.canonical_url
+
+
+def test_api_and_raw_snapshot_normalization_match() -> None:
+    payload = json.loads(
+        (
+            Path(__file__).parent
+            / "fixtures"
+            / "soar_listing_142107_sanitized.json"
+        ).read_text()
+    )
+    api_record = parse_listing_payload(
+        listing_id="142107",
+        payload=payload,
+        source="api/network",
+    )
+    raw_record = parse_listing_payload(
+        listing_id="142107",
+        payload={**payload, "unknown_field": {"nested": True}},
+        source="api/network",
+    )
+    assert api_record.metadata == raw_record.metadata
+
+
+def test_normalization_handles_malformed_optional_fields_and_duplicates() -> None:
+    record = parse_listing_payload(
+        listing_id="142107",
+        payload={
+            "uploader": None,
+            "uploader_id": "",
+            "tags": ["forest", "forest", " snow ", None, 3],
+            "createdAt": "2024-01-01T00:00:00-05:00",
+            "updatedAt": 1704067200,
+            "image_url": "https://cdn.example/listing-original/142107?token=secret",
+        },
+        source="api/network",
+    )
+    assert record.metadata.uploader_name is None
+    assert record.metadata.uploader_id is None
+    assert record.metadata.tags == ["forest", "snow"]
+    assert record.metadata.published_at is not None
+    assert record.metadata.published_at.tzinfo is not None
+    assert record.metadata.uploaded_at is not None
+    assert record.metadata.uploaded_at.tzinfo is not None
+    assert record.metadata.canonical_url is not None
 
 
 def test_inspect_prefers_api_then_browser_fallback(

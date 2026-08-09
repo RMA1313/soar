@@ -33,10 +33,8 @@ def test_parse_listing_observation_prefers_network_json() -> None:
         """,
         runtime={"leaflet": {"zoom": 12}},
     )
-    assert observation.listing_id == "142107"
-    assert observation.title is not None and observation.title.value == "DOM title"
-    assert observation.uploader is not None and observation.uploader.value == "jane"
-    assert observation.original_image_url is not None
-    assert observation.original_image_url.value == "https://cdn.example/image.png?token=%3Credacted%3E"
-    assert observation.geographic_data is not None
-
+    assert observation.metadata.listing_id == "142107"
+    assert observation.metadata.title == "DOM title"
+    assert observation.metadata.uploader_name == "jane"
+    assert observation.metadata.canonical_url == "https://soar.example/map/listings/142107"
+    assert observation.metadata.tags == ["forest", "snow"]

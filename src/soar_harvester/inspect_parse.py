@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from dataclasses import asdict
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import Any, Literal
 
-from soar_harvester.inspect_models import FieldValue, ListingObservation
+from soar_harvester.inspect_models import (
+    NormalizedListingMetadata,
+    SoarListingRecord,
+    _to_utc_datetime,
+)
 from soar_harvester.inspect_redact import redact_url
 
 
@@ -51,22 +55,115 @@ def _load_json_text(value: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _epoch_to_iso(value: Any) -> str | None:
-    if isinstance(value, (int, float)):
-        from datetime import UTC, datetime
-
-        return datetime.fromtimestamp(value, tz=UTC).isoformat().replace("+00:00", "Z")
-    if isinstance(value, str) and value:
-        return value
+def _string(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
     return None
 
 
-def _extract_text(value: Any) -> str | None:
-    return value if isinstance(value, str) and value else None
+def _number_to_utc(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=UTC)
+    return None
 
 
-def _coerce_raw_payload(payload: Any) -> dict[str, Any] | None:
-    return payload if isinstance(payload, dict) else None
+def _extract_uploader(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    uploader_name = _string(payload.get("uploader"))
+    uploader_id = _string(payload.get("uploader_id"))
+    if uploader_name is None:
+        uploader_name = _string(payload.get("username")) or _string(
+            payload.get("userName")
+        )
+    if uploader_id is None:
+        uploader_id = _string(payload.get("user_id")) or _string(payload.get("userId"))
+    return uploader_name, uploader_id
+
+
+def _extract_tags(payload: dict[str, Any]) -> list[str] | None:
+    tags = payload.get("tags")
+    if not isinstance(tags, list):
+        return None
+    return [item for item in tags if isinstance(item, str)]
+
+
+def _extract_dates(payload: dict[str, Any]) -> dict[str, Any]:
+    source_dates: dict[str, Any] = {}
+    for key in ("imagery_date", "published_at", "uploaded_at"):
+        if key in payload:
+            source_dates[key] = payload[key]
+    for key in ("created", "createdAt"):
+        if key in payload and "published_at" not in source_dates:
+            source_dates["published_at"] = payload[key]
+    for key in ("updatedAt", "uploadedAt"):
+        if key in payload and "uploaded_at" not in source_dates:
+            source_dates["uploaded_at"] = payload[key]
+    if "dates" in payload and isinstance(payload["dates"], list) and payload["dates"]:
+        source_dates.setdefault("imagery_date", payload["dates"][0])
+    if "available_dates" in payload and isinstance(payload["available_dates"], list):
+        source_dates["available_dates"] = (
+            payload["available_dates"][0] if payload["available_dates"] else None
+        )
+    return source_dates
+
+
+def _extract_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        return {**payload, **metadata}
+    return payload
+
+
+def normalize_listing_payload(
+    *,
+    listing_id: str,
+    payload: dict[str, Any],
+) -> NormalizedListingMetadata:
+    payload = _extract_metadata(payload)
+
+    uploader_name, uploader_id = _extract_uploader(payload)
+    canonical_url = _string(payload.get("canonical_url")) or _string(payload.get("url"))
+    title = _string(payload.get("title"))
+    description = _string(payload.get("description"))
+    tags = _extract_tags(payload)
+    source_dates = _extract_dates(payload)
+
+    imagery_date = _to_utc_datetime(source_dates.get("imagery_date"))
+    published_at = _to_utc_datetime(source_dates.get("published_at"))
+    uploaded_at = _to_utc_datetime(source_dates.get("uploaded_at"))
+    cleaned_source_dates = {
+        key: value
+        for key, value in (
+            ("imagery_date", imagery_date),
+            ("published_at", published_at),
+            ("uploaded_at", uploaded_at),
+        )
+        if value is not None
+    }
+    for key, value in source_dates.items():
+        if key not in cleaned_source_dates:
+            dt = _to_utc_datetime(value)
+            if dt is not None:
+                cleaned_source_dates[key] = dt
+
+    if canonical_url is None:
+        listing_url = _string(payload.get("image_url"))
+        if listing_url and "listing-original/" in listing_url:
+            canonical_url = redact_url(listing_url)
+
+    return NormalizedListingMetadata(
+        listing_id=listing_id,
+        canonical_url=canonical_url,
+        title=title,
+        description=description,
+        uploader_name=uploader_name,
+        uploader_id=uploader_id,
+        tags=tags or [],
+        imagery_date=imagery_date,
+        published_at=published_at,
+        uploaded_at=uploaded_at,
+        source_dates=cleaned_source_dates,
+    )
 
 
 def parse_listing_payload(
@@ -74,78 +171,9 @@ def parse_listing_payload(
     listing_id: str,
     payload: dict[str, Any],
     source: Literal["api/network", "dom", "leaflet/runtime"],
-) -> ListingObservation:
-    fields: dict[str, FieldValue | None] = {
-        "uploader": None,
-        "tags": None,
-        "available_dates": None,
-        "original_image_url": None,
-        "geographic_data": None,
-    }
-    metadata = _coerce_raw_payload(payload.get("metadata"))
-    if metadata is not None:
-        payload = {**payload, **metadata}
-
-    uploader = _extract_text(payload.get("uploader")) or _extract_text(
-        payload.get("username")
-    ) or _extract_text(payload.get("userName"))
-    if uploader is not None:
-        fields["uploader"] = FieldValue(uploader, source)
-
-    tags = payload.get("tags")
-    if isinstance(tags, list):
-        fields["tags"] = FieldValue(tags, source)
-
-    dates = payload.get("available_dates") or payload.get("dates")
-    if isinstance(dates, list):
-        fields["available_dates"] = FieldValue(dates, source)
-    else:
-        created = _epoch_to_iso(payload.get("created")) or _epoch_to_iso(
-            payload.get("createdAt")
-        )
-        updated = _epoch_to_iso(payload.get("updatedAt"))
-        if created is not None or updated is not None:
-            fields["available_dates"] = FieldValue(
-                [value for value in (created, updated) if value is not None],
-                source,
-            )
-
-    image_url = _extract_text(payload.get("original_image_url")) or _extract_text(
-        payload.get("image_url")
-    )
-    if image_url is not None:
-        fields["original_image_url"] = FieldValue(
-            redact_url(image_url),
-            source,
-            "redacted",
-        )
-    else:
-        listing_url = _extract_text(payload.get("url"))
-        if listing_url is not None and "listing-original/" in listing_url:
-            fields["original_image_url"] = FieldValue(
-                redact_url(listing_url),
-                source,
-                "redacted",
-            )
-
-    geo = payload.get("geometry") or payload.get("geojson") or payload.get("location")
-    if geo is None:
-        geo = payload.get("geometryGeoJson") or payload.get("geometryWKT")
-    if isinstance(geo, str):
-        parsed_geo = _load_json_text(geo)
-        if parsed_geo is not None:
-            geo = parsed_geo
-    if geo is not None:
-        fields["geographic_data"] = FieldValue(geo, source)
-
-    return ListingObservation(
-        listing_id=listing_id,
-        uploader=fields["uploader"],
-        tags=fields["tags"],
-        available_dates=fields["available_dates"],
-        original_image_url=fields["original_image_url"],
-        geographic_data=fields["geographic_data"],
-    )
+) -> SoarListingRecord:
+    metadata = normalize_listing_payload(listing_id=listing_id, payload=payload)
+    return SoarListingRecord(metadata=metadata, raw_payload=payload, source=source)
 
 
 def parse_listing_observation(
@@ -154,7 +182,7 @@ def parse_listing_observation(
     responses: list[dict[str, Any]],
     dom_html: str,
     runtime: dict[str, Any] | None = None,
-) -> ListingObservation:
+) -> SoarListingRecord:
     meta = _MetaParser()
     meta.feed(dom_html)
     runtime = runtime or {}
@@ -194,72 +222,27 @@ def parse_listing_observation(
             payloads.extend(item for item in _walk_json(body) if isinstance(item, dict))
         url = response.get("url")
         if isinstance(url, str) and "listing-original/" in url:
-            payloads.append({"original_image_url": url})
+            payloads.append({"image_url": url})
 
-    fields: dict[str, FieldValue | None] = {
-        "uploader": None,
-        "tags": None,
-        "available_dates": None,
-        "original_image_url": None,
-        "geographic_data": None,
-    }
-    fallback_original_image_url: str | None = None
+    merged: dict[str, Any] = {}
     for payload in payloads:
-        if fields["uploader"] is None:
-            observation = parse_listing_payload(
-                listing_id=listing_id, payload=payload, source="api/network"
-            )
-            fields["uploader"] = observation.uploader
-            fields["tags"] = observation.tags
-            fields["available_dates"] = observation.available_dates
-            fields["original_image_url"] = observation.original_image_url
-            fields["geographic_data"] = observation.geographic_data
-            preview_url = payload.get("previewUrl")
-            if isinstance(preview_url, str) and preview_url:
-                fallback_original_image_url = preview_url
-        else:
-            observation = parse_listing_payload(
-                listing_id=listing_id, payload=payload, source="api/network"
-            )
-            for name in fields:
-                if fields[name] is None:
-                    fields[name] = getattr(observation, name)
+        merged.update(payload)
+    if runtime.get("leaflet") is not None:
+        merged["leaflet"] = runtime["leaflet"]
+    if canonical_url is not None:
+        merged.setdefault("canonical_url", canonical_url)
+    if title is not None:
+        merged.setdefault("title", title)
+    if description is not None:
+        merged.setdefault("description", description)
 
-    if fields["geographic_data"] is None:
-        leaflet_state = runtime.get("leaflet")
-        if leaflet_state is not None:
-            fields["geographic_data"] = FieldValue(leaflet_state, "leaflet/runtime")
-
-    for response in responses:
-        url = response.get("url")
-        if isinstance(url, str) and "listing-original/" in url:
-            fields["original_image_url"] = FieldValue(
-                redact_url(url),
-                "api/network",
-                "redacted",
-            )
-            break
-
-    if fields["original_image_url"] is None and fallback_original_image_url is not None:
-        fields["original_image_url"] = FieldValue(
-            redact_url(fallback_original_image_url),
-            "api/network",
-            "redacted",
-        )
-
-    return ListingObservation(
-        listing_id=listing_id,
-        canonical_url=FieldValue(canonical_url, "dom") if canonical_url else None,
-        title=FieldValue(title, "dom") if title else None,
-        description=FieldValue(description, "dom") if description else None,
-        uploader=fields["uploader"],
-        tags=fields["tags"],
-        available_dates=fields["available_dates"],
-        original_image_url=fields["original_image_url"],
-        geographic_data=fields["geographic_data"],
-        raw_sources=responses,
+    normalized = normalize_listing_payload(listing_id=listing_id, payload=merged)
+    return SoarListingRecord(
+        metadata=normalized,
+        raw_payload=merged,
+        source="browser",
     )
 
 
-def observation_to_json(observation: ListingObservation) -> dict[str, Any]:
-    return asdict(observation)
+def observation_to_json(observation: SoarListingRecord) -> dict[str, Any]:
+    return observation.model_dump(mode="json")
