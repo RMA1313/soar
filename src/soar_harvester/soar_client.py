@@ -29,6 +29,38 @@ class SoarListingTimeoutError(SoarClientError):
     pass
 
 
+def _response_preview(response: httpx.Response, *, limit: int = 240) -> str:
+    try:
+        text = response.text
+    except Exception:
+        return "<unreadable>"
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    return f"{compact[:limit]}..."
+
+
+def _is_auth_like_html(response: httpx.Response) -> bool:
+    content_type = response.headers.get("content-type", "").lower()
+    if "text/html" not in content_type:
+        return False
+    preview = _response_preview(response, limit=800).lower()
+    return any(
+        token in preview
+        for token in (
+            "sign in",
+            "signin",
+            "log in",
+            "login",
+            "session expired",
+            "unauthorized",
+            "forbidden",
+            "cloudflare",
+            "access denied",
+        )
+    )
+
+
 @dataclass(slots=True)
 class SoarClient:
     base_url: str
@@ -67,8 +99,17 @@ class SoarClient:
         try:
             payload = response.json()
         except ValueError as exc:
+            content_type = response.headers.get("content-type")
+            preview = _response_preview(response)
+            if _is_auth_like_html(response):
+                raise SoarListingAuthError(
+                    "Soar listing response looked like an auth/session page "
+                    f"(status={response.status_code}, content_type={content_type!r})."
+                ) from exc
             raise SoarListingResponseError(
-                "Soar listing response was not valid JSON."
+                "Soar listing response was not valid JSON "
+                f"(status={response.status_code}, content_type={content_type!r}, "
+                f"body_preview={preview!r})."
             ) from exc
 
         if not isinstance(payload, dict):

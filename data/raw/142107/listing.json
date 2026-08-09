@@ -1,0 +1,102 @@
+{
+  "avatarUrl": "https://avatar.soar.earth/f7bfbe5082db42dfb0a5c4e7784917f3llh.png/preview",
+  "bboxWKT": "POLYGON((52.414162499999996 29.662004,52.414162499999996 29.672003999999998,52.4241625 29.672003999999998,52.4241625 29.662004,52.414162499999996 29.662004))",
+  "bookmarkedByCurrentUser": false,
+  "canonical_url": "https://soaratlas.com/",
+  "categories": [
+    "politics"
+  ],
+  "continents": [
+    "Asia"
+  ],
+  "counties": [
+    "Shiraz County"
+  ],
+  "countries": [
+    "Iran (Islamic Republic of)",
+    "Iran"
+  ],
+  "countriesCodes": [
+    "IRN"
+  ],
+  "created": "2026-07-23T01:51:01.802135Z",
+  "createdAt": 1784771461,
+  "description": "Satellite imagery shows the antenna on Mount Delak, overlooking Shiraz, Iran, has been damaged, with the structure appearing broken following the recent strikes.\n\nContains modified Copernicus Sentinel data 2026.",
+  "distoredGeometry": "POLYGON ((52.424544 29.66289, 52.413781 29.66289, 52.413781 29.671118, 52.424544 29.671118, 52.424544 29.66289))",
+  "domainName": "soar.earth",
+  "filehash": "e700e620823d9c4a2a6afaee6f6080b8",
+  "filename": "listing/prod/142107/e700e620823d9c4a2a6afaee6f6080b8.gif",
+  "files": [],
+  "filesize": 1236596,
+  "followedByCurrentUser": false,
+  "geohash": "tjm2bbdqz42m",
+  "geometryGeoJson": "{\"type\":\"Polygon\",\"coordinates\":[[[52.424544,29.66289],[52.413781,29.66289],[52.413781,29.671118],[52.424544,29.671118],[52.424544,29.66289]]]}",
+  "geometryWKT": "POLYGON((52.424544 29.66289,52.413781 29.66289,52.413781 29.671118,52.424544 29.671118,52.424544 29.66289))",
+  "height": 875,
+  "id": 142107,
+  "isAccessibleToCurrentUser": true,
+  "isPremiumGated": false,
+  "isSubscribedByCurrentUser": false,
+  "license": "CC BY 4.0",
+  "listingType": "GIF",
+  "localities": [
+    "Derak RD",
+    "Qarah Bagh Rural District"
+  ],
+  "locationInfo": {
+    "continents": [
+      "Asia"
+    ],
+    "counties": [
+      "Shiraz County"
+    ],
+    "countries": [
+      "Iran (Islamic Republic of)",
+      "Iran"
+    ],
+    "countriesCodes": [
+      "IRN"
+    ],
+    "localities": [
+      "Derak RD",
+      "Qarah Bagh Rural District"
+    ],
+    "mainRegions": [
+      "Southern Asia"
+    ],
+    "marineAreas": [],
+    "regions": [],
+    "states": [
+      "Fars Province"
+    ]
+  },
+  "mainRegions": [
+    "Southern Asia"
+  ],
+  "marineAreas": [],
+  "metadata": "{\"license\":\"CC BY 4.0\",\"description\":\"Satellite imagery shows the antenna on Mount Delak, overlooking Shiraz, Iran, has been damaged, with the structure appearing broken following the recent strikes.\\n\\nContains modified Copernicus Sentinel data 2026.\",\"seoTitle\":\"asia-iran-iran-islamic-republic-of-damage-to-antenna-on-mount-delak-shiraz-jul-22nd-2026-142107\",\"title\":\"Damage to Antenna on Mount Delak, Shiraz - Jul 22nd, 2026\",\"tags\":[\"#iran war\",\"#middle east\"]}",
+  "premiumContentCollectionIds": [],
+  "previewHeight": 875,
+  "previewUrl": "https://sp.soar.earth/listing-preview/142107?subdomain=soar.earth",
+  "previewWidth": 1000,
+  "regions": [],
+  "reputable": true,
+  "reviewSoar": "APPROVED",
+  "seoTitle": "asia-iran-iran-islamic-republic-of-damage-to-antenna-on-mount-delak-shiraz-jul-22nd-2026-142107",
+  "states": [
+    "Fars Province"
+  ],
+  "tags": [
+    "#iran war",
+    "#middle east"
+  ],
+  "title": "Damage to Antenna on Mount Delak, Shiraz - Jul 22nd, 2026",
+  "totalComments": 0,
+  "totalLikes": 13,
+  "totalViews": 391,
+  "updatedAt": 1784771487,
+  "userId": "f7bfbe5082db42dfb0a5c4e7784917f3",
+  "userName": "Conflict Mapping",
+  "userPoints": 22544,
+  "width": 1000
+}

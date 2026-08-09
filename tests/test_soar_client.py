@@ -116,6 +116,45 @@ async def test_soar_client_malformed_payload() -> None:
             await client.fetch_listing("142107")
 
 
+@pytest.mark.asyncio
+async def test_soar_client_html_response_reports_details() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text=(
+                "<!doctype html><html><head><title>Soar | The New Atlas"
+                "</title></head><body>app shell</body></html>"
+            ),
+        )
+
+    async with SoarClient(
+        "https://api-beta.soar.earth",
+        transport=_transport(handler),
+    ) as client:
+        with pytest.raises(SoarListingResponseError) as excinfo:
+            await client.fetch_listing("142107")
+
+    assert "content_type='text/html; charset=utf-8'" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_soar_client_html_auth_page_raises_auth_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text="<!doctype html><html><body>Please sign in to continue</body></html>",
+        )
+
+    async with SoarClient(
+        "https://api-beta.soar.earth",
+        transport=_transport(handler),
+    ) as client:
+        with pytest.raises(SoarListingAuthError):
+            await client.fetch_listing("142107")
+
+
 def test_parse_sanitized_fixture_normalizes_listing() -> None:
     payload = json.loads(
         (

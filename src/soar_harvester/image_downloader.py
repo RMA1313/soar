@@ -286,15 +286,17 @@ async def download_original_image(
     target_dir.mkdir(parents=True, exist_ok=True)
     existing = sorted(target_dir.glob("original.*"))
     if existing and not force:
-        path = existing[0]
+        asset = inspect_downloaded_image(settings.data_dir, listing_id)
+        if asset is None:
+            raise ImageDownloadError("Existing image file could not be inspected.")
         return DownloadedImageAsset(
-            listing_id=listing_id,
-            path=path,
-            mime_type=None,
-            bytes_written=path.stat().st_size,
-            sha256="",
-            width=None,
-            height=None,
+            listing_id=asset.listing_id,
+            path=asset.path,
+            mime_type=asset.mime_type,
+            bytes_written=asset.bytes_written,
+            sha256=asset.sha256,
+            width=asset.width,
+            height=asset.height,
             status="skipped",
         )
 

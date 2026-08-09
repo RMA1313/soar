@@ -10,6 +10,7 @@ import httpx
 import typer
 
 from soar_harvester.db import check_database, make_session_factory
+from soar_harvester.fetch_pipeline import FetchPipelineError, run_fetch_pipeline
 from soar_harvester.image_downloader import (
     AssetSource,
     ImageDownloadAuthError,
@@ -385,3 +386,42 @@ def download(value: str, force: bool = typer.Option(False, "--force")) -> None:
         typer.echo(f"dimensions: {result['width']}x{result['height']}")
     typer.echo(f"bytes: {result['bytes']}")
     typer.echo(f"sha256: {result['sha256']}")
+
+
+@app.command("fetch")
+def fetch(
+    value: str,
+    force: bool = typer.Option(False, "--force"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    settings = get_settings()
+    logger = get_logger(command="fetch")
+    listing_id = normalize_listing_id(value)
+    logger.info("starting_fetch", listing_id=listing_id, force=force)
+
+    try:
+        result = asyncio.run(
+            run_fetch_pipeline(settings=settings, value=listing_id, force=force)
+        )
+    except FetchPipelineError as exc:
+        logger.error("fetch_failed", listing_id=listing_id, stage=exc.stage)
+        typer.echo(f"{exc.stage}: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    output: dict[str, str | int | None] = {
+        "listing_id": result.listing_id,
+        "title": result.title,
+        "geo_summary": result.geo_summary,
+        "image_path": result.image_path,
+        "image_dimensions": result.image_dimensions,
+        "image_bytes": result.image_bytes,
+        "sha256": result.sha256,
+        "persisted_status": "persisted" if result.persisted else "not-persisted",
+        "download_status": result.download_status,
+        "acquisition_path": result.acquisition_path,
+    }
+    if json_output:
+        typer.echo(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    for key, item in output.items():
+        typer.echo(f"{key}: {item}")
