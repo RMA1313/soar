@@ -131,6 +131,22 @@ def test_parse_sanitized_fixture_normalizes_listing() -> None:
     assert observation.metadata.tags == ["forest", "snow"]
     assert observation.metadata.canonical_url is not None
     assert "token=%3Credacted%3E" in observation.metadata.canonical_url
+    assert observation.geo is not None
+    assert observation.geo.geo_source == "api"
+    assert observation.geo.geo_confidence == "exact"
+    assert observation.geo.center == {"lat": 29.667004, "lon": 52.4191625}
+    assert observation.geo.footprint == {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [52.424544, 29.66289],
+                [52.413781, 29.66289],
+                [52.413781, 29.671118],
+                [52.424544, 29.671118],
+                [52.424544, 29.66289],
+            ]
+        ],
+    }
 
 
 def test_api_and_raw_snapshot_normalization_match() -> None:
@@ -152,6 +168,42 @@ def test_api_and_raw_snapshot_normalization_match() -> None:
         source="api/network",
     )
     assert api_record.metadata == raw_record.metadata
+    assert api_record.geo == raw_record.geo
+
+
+def test_geo_polygon_geometry_is_preserved() -> None:
+    record = parse_listing_payload(
+        listing_id="142107",
+        payload={
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [
+                        [51.0, 35.0],
+                        [52.0, 35.0],
+                        [52.0, 36.0],
+                        [51.0, 36.0],
+                        [51.0, 35.0],
+                    ]
+                ],
+            }
+        },
+        source="api/network",
+    )
+    assert record.geo is not None
+    assert record.geo.footprint == {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [51.0, 35.0],
+                [52.0, 35.0],
+                [52.0, 36.0],
+                [51.0, 36.0],
+                [51.0, 35.0],
+            ]
+        ],
+    }
+    assert record.geo.center == {"lat": 35.5, "lon": 51.5}
 
 
 def test_normalization_handles_malformed_optional_fields_and_duplicates() -> None:

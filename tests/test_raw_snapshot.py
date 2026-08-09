@@ -177,3 +177,33 @@ def test_raw_snapshot_normalizes_like_api_payload(tmp_path: Path) -> None:
         source="api/network",
     )
     assert api_record.metadata == raw_record.metadata
+    assert api_record.geo == raw_record.geo
+
+
+def test_bounds_only_geo_derives_center_and_rectangle() -> None:
+    record = parse_listing_payload(
+        listing_id="142107",
+        payload={
+            "bounds": {
+                "ne": {"lat": 36.0, "lon": 52.0},
+                "sw": {"lat": 35.0, "lon": 51.0},
+            }
+        },
+        source="api/network",
+    )
+    assert record.geo is not None
+    assert record.geo.center == {"lat": 35.5, "lon": 51.5}
+    assert record.geo.geo_source == "derived"
+    assert record.geo.geo_confidence == "derived"
+    assert record.geo.footprint == {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [51.0, 35.0],
+                [52.0, 35.0],
+                [52.0, 36.0],
+                [51.0, 36.0],
+                [51.0, 35.0],
+            ]
+        ],
+    }

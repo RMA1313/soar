@@ -195,6 +195,15 @@ def inspect(
         "uploaded_at",
     ):
         typer.echo(f"{key}: {metadata.get(key)}")
+    geo = observation.get("geo")
+    if geo is None:
+        typer.echo("geo: None")
+        return
+    typer.echo(f"geo_source: {geo.get('geo_source')}")
+    typer.echo(f"geo_confidence: {geo.get('geo_confidence')}")
+    typer.echo(f"geo_center: {geo.get('center')}")
+    typer.echo(f"geo_bounds: {geo.get('bounds')}")
+    typer.echo(f"geo_footprint: {geo.get('footprint')}")
 
 
 @app.command("inspect-raw")

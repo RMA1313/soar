@@ -1,12 +1,11 @@
 {
-  "id": "142107",
+  "id": 142107,
+  "listingType": "GIF",
+  "geometryGeoJson": "{\"type\":\"Polygon\",\"coordinates\":[[[52.424544,29.66289],[52.413781,29.66289],[52.413781,29.671118],[52.424544,29.671118],[52.424544,29.66289]]]}",
+  "bboxWKT": "POLYGON((52.414162499999996 29.662004,52.414162499999996 29.672003999999998,52.4241625 29.672003999999998,52.4241625 29.662004,52.414162499999996 29.662004))",
   "title": "Sanitized listing",
   "uploader": "example-user",
   "tags": ["forest", "snow"],
   "dates": ["2024-01-01"],
-  "image_url": "https://sp.soar.earth/listing-original/142107?subdomain=soar.earth&token=<redacted>",
-  "geometry": {
-    "type": "Point",
-    "coordinates": [51.4, 35.7]
-  }
+  "image_url": "https://sp.soar.earth/listing-original/142107?subdomain=soar.earth&token=<redacted>"
 }

@@ -38,3 +38,34 @@ def test_parse_listing_observation_prefers_network_json() -> None:
     assert observation.metadata.uploader_name == "jane"
     assert observation.metadata.canonical_url == "https://soar.example/map/listings/142107"
     assert observation.metadata.tags == ["forest", "snow"]
+    assert observation.geo is not None
+    assert observation.geo.geo_source == "api"
+    assert observation.geo.geo_confidence == "exact"
+
+
+def test_parse_listing_observation_viewport_fallback() -> None:
+    observation = parse_listing_observation(
+        listing_id="142107",
+        responses=[],
+        dom_html="<html><head></head><body></body></html>",
+        runtime={"viewport": {"center": {"lat": 35.7, "lon": 51.4}}},
+    )
+    assert observation.geo is not None
+    assert observation.geo.geo_source == "viewport"
+    assert observation.geo.geo_confidence == "approximate"
+
+
+def test_parse_listing_observation_invalid_geo_is_missing() -> None:
+    observation = parse_listing_observation(
+        listing_id="142107",
+        responses=[
+            {
+                "json": {
+                    "geometry": {"type": "Point", "coordinates": [999, 2]},
+                }
+            }
+        ],
+        dom_html="<html><head></head><body></body></html>",
+        runtime={},
+    )
+    assert observation.geo is None
