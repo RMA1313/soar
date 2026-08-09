@@ -10,6 +10,7 @@ import httpx
 import typer
 
 from soar_harvester.db import check_database, make_session_factory
+from soar_harvester.discovery import fetch_discovery_page
 from soar_harvester.fetch_pipeline import FetchPipelineError, run_fetch_pipeline
 from soar_harvester.image_downloader import (
     AssetSource,
@@ -27,6 +28,7 @@ from soar_harvester.inspect_parse import (
     parse_listing_observation,
     parse_listing_payload,
 )
+from soar_harvester.inspect_redact import redact_url
 from soar_harvester.logging import configure_logging, get_logger
 from soar_harvester.persistence import ListingWrite, get_listing, upsert_listing
 from soar_harvester.raw_snapshot import (
@@ -84,6 +86,127 @@ def login() -> None:
 
     logger.info("starting_login_flow")
     asyncio.run(_login())
+
+
+def _is_listing_endpoint(url: str) -> bool:
+    return "/v1/listings" in url or "/v1/platform/autocomplete" in url
+
+
+def _api_base_url(base_url: str) -> str:
+    return base_url.rstrip("/").replace("beta.soar.earth", "api-beta.soar.earth")
+
+
+@app.command("discovery-probe")
+def discovery_probe() -> None:
+    settings = get_settings()
+
+    async def _probe() -> None:
+        seen: dict[tuple[str, str], dict[str, Any]] = {}
+
+        async def _handler(page: Any) -> dict[str, object]:
+            async def _on_response(response: Any) -> None:
+                request = response.request
+                if request.resource_type not in {"fetch", "xhr"}:
+                    return
+                url = redact_url(response.url)
+                if not _is_listing_endpoint(url):
+                    return
+                body: dict[str, Any] | None = None
+                try:
+                    body = await response.json()
+                except Exception:
+                    body = None
+                if isinstance(body, dict):
+                    seen[(request.method, url)] = {
+                        "method": request.method,
+                        "url": url,
+                        "status": response.status,
+                        "body": body,
+                    }
+
+            page.on("response", _on_response)
+            await page.goto(
+                f"{settings.soar_base_url.rstrip('/')}/discover",
+                wait_until="domcontentloaded",
+            )
+            await page.wait_for_timeout(4000)
+            try:
+                await page.locator(
+                    'input[placeholder="Search for Maps!"]'
+                ).fill("wildfire")
+                await page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            return {"seen": len(seen)}
+
+        await with_persistent_context(settings, _handler)
+
+        async with httpx.AsyncClient(
+            base_url=_api_base_url(settings.soar_base_url),
+            timeout=httpx.Timeout(20.0),
+            follow_redirects=True,
+        ) as client:
+            catalog = await fetch_discovery_page(
+                client,
+                endpoint="/v1/listings?limit=5&offset=0&orderBy=CREATED&onlyMaps=false&minimized=true",
+            )
+            search = await fetch_discovery_page(
+                client,
+                endpoint="/v1/platform/autocomplete?text=wildfire&types=SEARCH&limit=10",
+            )
+            map_feed = await fetch_discovery_page(
+                client,
+                endpoint="/v1/listings?aoi=POLYGON+((180+90,+-180+90,+-180+-90,+180+-90,+180+90))&limit=25&offset=0",
+            )
+
+        typer.echo("frontend-used endpoints:")
+        for method, url, body in sorted(
+            (
+                item["method"],
+                item["url"],
+                item["body"],
+            )
+            for item in seen.values()
+        ):
+                typer.echo(f"- {method} {url}")
+                if "/v1/listings?" in url:
+                    typer.echo("  pagination: offset-based")
+                    typer.echo(f"  next_cursor: {body.get('nextCursor')!r}")
+                    sample_ids = [
+                        item.get("id")
+                        for item in body.get("listings", [])
+                        if isinstance(item, dict) and item.get("id") is not None
+                    ][:5]
+                    typer.echo(
+                        "  sample_ids: "
+                        f"{sample_ids}"
+                    )
+                elif "/v1/platform/autocomplete" in url:
+                    typer.echo("  pagination: limit-only")
+                    sample_ids = [
+                        item.get("id")
+                        for item in body.get("list", [])
+                        if isinstance(item, dict) and item.get("id") is not None
+                    ][:5]
+                    typer.echo("  sample_ids: " f"{sample_ids}")
+
+        typer.echo("direct-httpx probe:")
+        for page in (catalog, search, map_feed):
+            typer.echo(f"- {page.method} {page.endpoint}")
+            typer.echo(
+                "  sample_ids: "
+                f"{[item.id for item in page.listings[:5] if item.id is not None]}"
+            )
+            typer.echo(f"  next_cursor: {page.next_cursor!r}")
+            typer.echo(f"  count: {len(page.listings)}")
+
+        if catalog.listings:
+            typer.echo(
+                "catalog sample ids: "
+                + ", ".join(str(item.id) for item in catalog.listings[:5])
+            )
+
+    asyncio.run(_probe())
 
 
 def _inspect_listing(
