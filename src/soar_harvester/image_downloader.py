@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from soar_harvester.progress import ImageDownloadProgressState, ProgressReporter
 from soar_harvester.settings import Settings
 
 _CHUNK_SIZE = 1024 * 1024
@@ -123,8 +124,6 @@ def inspect_downloaded_image(
 
 
 AuthCookieProvider = Callable[[], Awaitable[dict[str, str]]]
-
-
 def resolve_original_asset_source(
     payload: dict[str, Any], listing_id: str
 ) -> AssetSource:
@@ -386,6 +385,9 @@ async def _download_to_tempfile(
     url: str,
     final_path: Path,
     headers: dict[str, str] | None = None,
+    progress: ProgressReporter | None = None,
+    listing_id: str,
+    filename: str,
 ) -> tuple[Path, str, int, str, tuple[int, int] | None]:
     part_path = _temp_path(final_path)
     part_path.parent.mkdir(parents=True, exist_ok=True)
@@ -410,6 +412,20 @@ async def _download_to_tempfile(
                 raise ImageDownloadResponseError(
                     "Original asset response was not an image."
                 )
+            total_bytes: int | None = None
+            content_length = response.headers.get("content-length")
+            if content_length and content_length.isdigit():
+                total_bytes = int(content_length)
+            if progress is not None:
+                progress.image_started(
+                    ImageDownloadProgressState(
+                        listing_id=listing_id,
+                        filename=filename,
+                        content_type=mime_type,
+                        downloaded_bytes=0,
+                        total_bytes=total_bytes,
+                    )
+                )
             with part_path.open("wb") as handle:
                 async for chunk in response.aiter_bytes(_CHUNK_SIZE):
                     if not chunk:
@@ -419,6 +435,16 @@ async def _download_to_tempfile(
                     if len(prefix) < 65536:
                         prefix.extend(chunk[: 65536 - len(prefix)])
                     handle.write(chunk)
+                    if progress is not None:
+                        progress.image_updated(
+                            ImageDownloadProgressState(
+                                listing_id=listing_id,
+                                filename=filename,
+                                content_type=mime_type,
+                                downloaded_bytes=total,
+                                total_bytes=total_bytes,
+                            )
+                        )
         if total <= 0:
             raise ImageDownloadResponseError("Original image response was empty.")
         dimensions = _parse_dimensions(mime_type, bytes(prefix))
@@ -457,6 +483,7 @@ async def download_original_image(
     client: httpx.AsyncClient,
     force: bool = False,
     cookie_provider: AuthCookieProvider | None = None,
+    progress: ProgressReporter | None = None,
 ) -> DownloadedImageAsset:
     target_dir = Path(settings.data_dir) / "images" / listing_id
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -465,6 +492,17 @@ async def download_original_image(
         asset = inspect_downloaded_image(settings.data_dir, listing_id)
         if asset is None:
             raise ImageDownloadError("Existing image file could not be inspected.")
+        if progress is not None:
+            progress.image_skipped(
+                ImageDownloadProgressState(
+                    listing_id=listing_id,
+                    filename=asset.path.name,
+                    content_type=asset.mime_type,
+                    downloaded_bytes=asset.bytes_written,
+                    total_bytes=asset.bytes_written,
+                    status="skipped",
+                )
+            )
         return DownloadedImageAsset(
             listing_id=asset.listing_id,
             path=asset.path,
@@ -477,6 +515,7 @@ async def download_original_image(
         )
 
     base_path = target_dir / "original"
+    filename = base_path.name
     part_path: Path | None = None
     try:
         headers = await _auth_headers_from_cookies(cookie_provider)
@@ -485,6 +524,9 @@ async def download_original_image(
             url=asset_source.url,
             final_path=base_path,
             headers=headers or None,
+            progress=progress,
+            listing_id=listing_id,
+            filename=filename,
         )
         final_path = await _finalize_download(
             part_path=part_path,
@@ -498,7 +540,7 @@ async def download_original_image(
             "webp": "image/webp",
             "avif": "image/avif",
         }.get(extension)
-        return DownloadedImageAsset(
+        asset = DownloadedImageAsset(
             listing_id=listing_id,
             path=final_path,
             mime_type=mime_type,
@@ -508,6 +550,32 @@ async def download_original_image(
             height=None if dimensions is None else dimensions[1],
             status="downloaded",
         )
+        if progress is not None:
+            progress.image_finished(
+                ImageDownloadProgressState(
+                    listing_id=listing_id,
+                    filename=asset.path.name,
+                    content_type=asset.mime_type,
+                    downloaded_bytes=asset.bytes_written,
+                    total_bytes=asset.bytes_written,
+                    status="downloaded",
+                )
+            )
+        return asset
+    except Exception as exc:
+        if progress is not None:
+            progress.image_failed(
+                ImageDownloadProgressState(
+                    listing_id=listing_id,
+                    filename=base_path.name,
+                    content_type=None,
+                    downloaded_bytes=0,
+                    total_bytes=None,
+                    status="failed",
+                ),
+                str(exc),
+            )
+        raise
     finally:
         if part_path is not None and part_path.exists():
             part_path.unlink(missing_ok=True)

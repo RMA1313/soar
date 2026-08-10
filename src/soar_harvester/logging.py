@@ -6,11 +6,17 @@ from typing import Any
 import structlog
 
 
+class _SuppressHttpxRequestFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not record.getMessage().startswith("HTTP Request:")
+
+
 def configure_logging(level: str) -> None:
     logging.basicConfig(
         level=level.upper(),
         format="%(message)s",
     )
+    logging.getLogger("httpx").addFilter(_SuppressHttpxRequestFilter())
     structlog.configure(
         processors=[
             structlog.processors.TimeStamper(fmt="iso"),

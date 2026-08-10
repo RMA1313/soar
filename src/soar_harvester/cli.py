@@ -2,14 +2,34 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, cast
 
+import click
 import httpx
 import typer
-from sqlalchemy import BigInteger, cast, func, select
+from rich.console import Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    ProgressColumn,
+    SpinnerColumn,
+    TaskID,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
+from rich.text import Text
+from sqlalchemy import BigInteger, func, select
+from sqlalchemy import cast as sa_cast
 
 from soar_harvester.db import check_database, make_session_factory
 from soar_harvester.db_models import (
@@ -53,6 +73,11 @@ from soar_harvester.persistence import (
     upsert_discovery_enumeration_checkpoint,
     upsert_listing,
 )
+from soar_harvester.progress import (
+    CatalogProgressState,
+    ImageDownloadProgressState,
+    ProgressReporter,
+)
 from soar_harvester.raw_snapshot import (
     listing_snapshot_paths,
     load_raw_snapshot,
@@ -71,10 +96,230 @@ from soar_harvester.soar_client import (
 app = typer.Typer(help="Soar Atlas harvester utilities.")
 
 
+@dataclass(slots=True)
+class _CliContext:
+    verbose: bool
+    no_progress: bool
+
+
 @app.callback()
-def main() -> None:
+def main(
+    ctx: typer.Context,
+    verbose: bool = typer.Option(False, "--verbose"),
+    no_progress: bool = typer.Option(False, "--no-progress"),
+) -> None:
     settings = get_settings()
-    configure_logging(settings.log_level)
+    configure_logging("debug" if verbose else settings.log_level)
+    ctx.obj = _CliContext(verbose=verbose, no_progress=no_progress)
+
+
+def _format_seconds(value: float | None) -> str:
+    if value is None or value < 0:
+        return "n/a"
+    minutes, seconds = divmod(int(value + 0.5), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:d}:{seconds:02d}"
+
+
+class _RateColumn(ProgressColumn):
+    def render(self, task: Any) -> Text:
+        rate = task.speed or 0.0
+        return Text(f"{rate:.1f}/s" if rate else "0.0/s")
+
+
+class _EtaColumn(ProgressColumn):
+    def render(self, task: Any) -> Text:
+        remaining = task.time_remaining
+        if remaining is None:
+            return Text("n/a")
+        return Text(_format_seconds(float(remaining)))
+
+
+class _CatalogProgressReporter(ProgressReporter):
+    def __init__(self, *, total: int, live: bool) -> None:
+        self._total = total
+        self._live = live
+        self._lock = Lock()
+        self._started = time.monotonic()
+        self._processed = 0
+        self._completed = 0
+        self._metadata_only = 0
+        self._failed = 0
+        self._skipped = 0
+        self._active = 0
+        self._catalog_progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold]catalog[/bold]"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TextColumn("{task.fields[summary]}"),
+            TimeElapsedColumn(),
+            _RateColumn(),
+            _EtaColumn(),
+            expand=True,
+            transient=True,
+        )
+        self._image_progress = Progress(
+            SpinnerColumn(),
+            TextColumn("{task.fields[label]}"),
+            BarColumn(),
+            DownloadColumn(),
+            TaskProgressColumn(),
+            TextColumn("{task.fields[speed]}"),
+            TextColumn("{task.fields[elapsed]}"),
+            TextColumn("{task.fields[eta]}"),
+            expand=True,
+            transient=True,
+        )
+        self._catalog_task: TaskID = self._catalog_progress.add_task(
+            "catalog",
+            total=total,
+            completed=0,
+            summary=self._summary_text(),
+        )
+        self._image_tasks: dict[str, TaskID] = {}
+        self._image_started_at: dict[str, float] = {}
+        self._live = live
+        self._live_ctx = Live(self._render(), refresh_per_second=12) if live else None
+
+    def __enter__(self) -> _CatalogProgressReporter:
+        if self._live_ctx is not None:
+            self._live_ctx.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._live_ctx is not None:
+            self._live_ctx.__exit__(exc_type, exc, tb)
+
+    def _summary_text(self) -> str:
+        elapsed = time.monotonic() - self._started
+        rate = self._processed / elapsed if elapsed > 0 else 0.0
+        eta = None
+        remaining = max(self._total - self._processed, 0)
+        if rate > 0 and remaining > 0:
+            eta = remaining / rate
+        eta_text = _format_seconds(eta)
+        return (
+            f"{self._processed}/{self._total} "
+            f"completed={self._completed} "
+            f"metadata-only={self._metadata_only} "
+            f"failed={self._failed} "
+            f"skipped={self._skipped} "
+            f"active={self._active} "
+            f"elapsed={elapsed:.1f}s "
+            f"rate={rate:.1f}/s "
+            f"eta={eta_text}"
+        )
+
+    def _render(self) -> Group:
+        return Group(
+            Panel(self._catalog_progress, title="Catalog", border_style="cyan"),
+            Panel(self._image_progress, title="Active Downloads", border_style="green"),
+        )
+
+    def _refresh(self) -> None:
+        if self._live_ctx is not None:
+            self._live_ctx.update(self._render(), refresh=True)
+
+    def catalog_started(self, total: int) -> None:
+        return None
+
+    def catalog_updated(self, state: CatalogProgressState) -> None:
+        with self._lock:
+            self._processed = state.processed
+            self._completed = state.completed
+            self._metadata_only = state.metadata_only
+            self._failed = state.failed
+            self._skipped = state.skipped
+            self._active = state.active
+            self._catalog_progress.update(
+                self._catalog_task,
+                completed=state.processed,
+                summary=self._summary_text(),
+            )
+            self._refresh()
+
+    def catalog_finished(self, state: CatalogProgressState) -> None:
+        self.catalog_updated(state)
+
+    def image_started(self, state: ImageDownloadProgressState) -> None:
+        with self._lock:
+            task_id = self._image_progress.add_task(
+                state.listing_id,
+                total=state.total_bytes,
+                label=f"{state.listing_id} {state.filename}",
+                speed="0.0/s",
+                elapsed="0.0s",
+                eta="n/a",
+            )
+            self._image_tasks[state.listing_id] = task_id
+            self._image_started_at[state.listing_id] = time.monotonic()
+            self._refresh()
+
+    def image_updated(self, state: ImageDownloadProgressState) -> None:
+        with self._lock:
+            task_id = self._image_tasks.get(state.listing_id)
+            if task_id is None:
+                return
+            elapsed = self._elapsed_seconds(state.listing_id)
+            self._image_progress.update(
+                task_id,
+                completed=state.downloaded_bytes,
+                label=f"{state.listing_id} {state.filename}",
+                speed=self._speed_text(state, elapsed),
+                elapsed=_format_seconds(elapsed),
+                eta=self._eta_text(state),
+            )
+            self._refresh()
+
+    def image_finished(self, state: ImageDownloadProgressState) -> None:
+        with self._lock:
+            task_id = self._image_tasks.pop(state.listing_id, None)
+            if task_id is None:
+                return
+            elapsed = self._elapsed_seconds(state.listing_id)
+            self._image_progress.update(
+                task_id,
+                completed=state.downloaded_bytes,
+                label=f"{state.listing_id} {state.filename} done",
+                speed=self._speed_text(state, elapsed),
+                elapsed=_format_seconds(elapsed),
+                eta=_format_seconds(0.0),
+            )
+            self._image_progress.remove_task(task_id)
+            self._image_started_at.pop(state.listing_id, None)
+            self._refresh()
+
+    def image_failed(self, state: ImageDownloadProgressState, message: str) -> None:
+        with self._lock:
+            task_id = self._image_tasks.pop(state.listing_id, None)
+            if task_id is not None:
+                self._image_progress.remove_task(task_id)
+            self._image_started_at.pop(state.listing_id, None)
+            self._refresh()
+
+    def image_skipped(self, state: ImageDownloadProgressState) -> None:
+        return None
+
+    def _elapsed_seconds(self, listing_id: str) -> float:
+        started_at = self._image_started_at.get(listing_id, self._started)
+        return max(time.monotonic() - started_at, 0.001)
+
+    def _speed_text(self, state: ImageDownloadProgressState, elapsed: float) -> str:
+        speed = state.downloaded_bytes / elapsed
+        return f"{speed:.1f} B/s"
+
+    def _eta_text(self, state: ImageDownloadProgressState) -> str:
+        if state.total_bytes is None or state.downloaded_bytes <= 0:
+            return "n/a"
+        elapsed = self._elapsed_seconds(state.listing_id)
+        rate = state.downloaded_bytes / elapsed
+        if rate <= 0:
+            return "n/a"
+        remaining = max((state.total_bytes - state.downloaded_bytes) / rate, 0)
+        return _format_seconds(remaining)
 
 
 @app.command("db-check")
@@ -792,7 +1037,7 @@ def _catalog_listing_ids(
             )
             .where(DiscoveryCatalog.source == "soar")
             .order_by(
-                cast(DiscoveryCatalog.source_id, BigInteger),
+            sa_cast(DiscoveryCatalog.source_id, BigInteger),
                 DiscoveryCatalog.source_id,
             )
         ).all()
@@ -832,6 +1077,14 @@ def _batch_progress_line(
     )
 
 
+def _make_progress_reporter(
+    total: int, ctx: _CliContext | None
+) -> ProgressReporter | None:
+    if ctx is None or ctx.no_progress or not sys.stdout.isatty():
+        return None
+    return _CatalogProgressReporter(total=total, live=True)
+
+
 def _run_batch_fetch(
     *,
     settings: Any,
@@ -839,6 +1092,7 @@ def _run_batch_fetch(
     force: bool,
     concurrency: int,
     image_concurrency: int,
+    progress: ProgressReporter | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     api_limit = asyncio.Semaphore(concurrency)
@@ -860,6 +1114,7 @@ def _run_batch_fetch(
                     api_semaphore=api_limit,
                     image_semaphore=image_limit,
                 ),
+                progress=progress,
             )
             return {"listing_id": listing_id, "result": result}
         except FetchPipelineError as exc:
@@ -905,6 +1160,24 @@ def _run_batch_fetch(
                         skipped += 1
                     else:
                         completed += 1
+                    if progress is not None:
+                        progress.catalog_updated(
+                            CatalogProgressState(
+                                total=len(listing_ids),
+                                processed=completed + skipped + metadata_only + failed,
+                                completed=completed,
+                                metadata_only=metadata_only,
+                                failed=failed,
+                                skipped=skipped,
+                                active=len(in_flight),
+                                elapsed_seconds=time.monotonic() - started,
+                                rate_per_second=(
+                                    (completed + skipped + metadata_only + failed)
+                                    / max(time.monotonic() - started, 0.001)
+                                ),
+                                eta_seconds=None,
+                            )
+                        )
                     results.append(
                         {
                             "listing_id": result.listing_id,
@@ -913,17 +1186,6 @@ def _run_batch_fetch(
                             "acquisition_path": result.acquisition_path,
                         }
                     )
-                typer.echo(
-                    _batch_progress_line(
-                        total=len(listing_ids),
-                        completed=completed,
-                        skipped=skipped,
-                        metadata_only=metadata_only,
-                        failed=failed,
-                        active=len(in_flight),
-                        started_monotonic=started,
-                    )
-                )
                 _spawn()
         except KeyboardInterrupt:
             first_interrupt = True
@@ -1081,13 +1343,27 @@ def fetch_many(
         force=force,
     )
     try:
-        output = _run_batch_fetch(
-            settings=settings,
-            listing_ids=listing_ids,
-            force=force,
-            concurrency=concurrency,
-            image_concurrency=effective_image_concurrency,
-        )
+        cli_ctx = click.get_current_context().obj
+        reporter = _make_progress_reporter(len(listing_ids), cli_ctx)
+        if reporter is None:
+            output = _run_batch_fetch(
+                settings=settings,
+                listing_ids=listing_ids,
+                force=force,
+                concurrency=concurrency,
+                image_concurrency=effective_image_concurrency,
+                progress=None,
+            )
+        else:
+            with cast(Any, reporter):
+                output = _run_batch_fetch(
+                    settings=settings,
+                    listing_ids=listing_ids,
+                    force=force,
+                    concurrency=concurrency,
+                    image_concurrency=effective_image_concurrency,
+                    progress=reporter,
+                )
     except KeyboardInterrupt:
         typer.echo("batch interrupted; completed listings were preserved", err=True)
         raise typer.Exit(code=130) from None
@@ -1140,13 +1416,27 @@ def fetch_catalog(
         recheck_terminal=recheck_terminal,
     )
     try:
-        output = _run_batch_fetch(
-            settings=settings,
-            listing_ids=listing_ids,
-            force=force,
-            concurrency=concurrency,
-            image_concurrency=effective_image_concurrency,
-        )
+        cli_ctx = click.get_current_context().obj
+        reporter = _make_progress_reporter(len(listing_ids), cli_ctx)
+        if reporter is None:
+            output = _run_batch_fetch(
+                settings=settings,
+                listing_ids=listing_ids,
+                force=force,
+                concurrency=concurrency,
+                image_concurrency=effective_image_concurrency,
+                progress=None,
+            )
+        else:
+            with cast(Any, reporter):
+                output = _run_batch_fetch(
+                    settings=settings,
+                    listing_ids=listing_ids,
+                    force=force,
+                    concurrency=concurrency,
+                    image_concurrency=effective_image_concurrency,
+                    progress=reporter,
+                )
     except KeyboardInterrupt:
         typer.echo("batch interrupted; completed listings were preserved", err=True)
         raise typer.Exit(code=130) from None

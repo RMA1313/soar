@@ -26,6 +26,7 @@ from soar_harvester.inspect_parse import (
     parse_listing_payload,
 )
 from soar_harvester.persistence import ListingWrite, get_listing, upsert_listing
+from soar_harvester.progress import ProgressReporter
 from soar_harvester.raw_snapshot import load_raw_snapshot, save_raw_snapshot
 from soar_harvester.soar_client import (
     SoarClient,
@@ -273,6 +274,7 @@ async def run_fetch_pipeline(
     value: str,
     force: bool = False,
     limits: FetchPipelineLimits | None = None,
+    progress: ProgressReporter | None = None,
 ) -> FetchPipelineResult:
     listing_id = normalize_listing_id(value)
     session_factory = make_session_factory(settings.database_url)
@@ -389,6 +391,7 @@ async def run_fetch_pipeline(
                             asset_source=source,
                             client=http_client,
                             force=force,
+                            progress=progress,
                         )
                     except ImageDownloadAuthError:
                         cookies = await _browser_cookie_provider(settings)
@@ -403,6 +406,7 @@ async def run_fetch_pipeline(
                             client=http_client,
                             force=force,
                             cookie_provider=_cookies,
+                            progress=progress,
                         )
         except Exception as exc:
             failure = _sanitize_error("image", exc)
