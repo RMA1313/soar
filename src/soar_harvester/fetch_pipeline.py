@@ -10,9 +10,9 @@ import httpx
 
 from soar_harvester.db import make_session_factory
 from soar_harvester.image_downloader import (
+    AssetClassification,
     DownloadedImageAsset,
     ImageDownloadAuthError,
-    ImageDownloadError,
     download_original_image,
     inspect_downloaded_image,
     resolve_listing_asset_source,
@@ -98,6 +98,14 @@ def _sanitize_error(stage: FetchStage, exc: Exception) -> str:
     if not message:
         message = "unexpected error"
     return f"{stage}: {message}"
+
+
+def _is_terminal_asset_status(status: str) -> bool:
+    return status in {
+        AssetClassification.METADATA_ONLY.value,
+        AssetClassification.UNSUPPORTED_ASSET_TYPE.value,
+        AssetClassification.INACCESSIBLE.value,
+    }
 
 
 def _is_valid_image(image: DownloadedImageAsset | None) -> bool:
@@ -297,7 +305,7 @@ async def run_fetch_pipeline(
             sha256=existing_image.sha256 or None,
             persisted=True,
             download_status=existing_image.status,
-            asset_status="downloadable",
+            asset_status=AssetClassification.ORIGINAL_IMAGE.value,
             acquisition_path="reused",
             raw_snapshot_path=existing_row.get("raw_snapshot_path"),
             image_skipped=True,
@@ -360,7 +368,9 @@ async def run_fetch_pipeline(
     asset_resolution = resolve_listing_asset_source(raw_payload, listing_id)
     image: DownloadedImageAsset | None = existing_image
     asset_status = asset_resolution.status
-    if asset_status == "downloadable" and (force or image is None):
+    if asset_status == AssetClassification.ORIGINAL_IMAGE.value and (
+        force or image is None
+    ):
         try:
             source = asset_resolution.source
             assert source is not None
@@ -391,11 +401,45 @@ async def run_fetch_pipeline(
                             force=force,
                             cookie_provider=_cookies,
                         )
-        except ImageDownloadError as exc:
-            raise FetchPipelineError("image", "Failed to download image.") from exc
+        except Exception as exc:
+            failure = _sanitize_error("image", exc)
+            try:
+                with session_factory.begin() as session:
+                    upsert_listing(
+                        session,
+                        ListingWrite(
+                            metadata=metadata,
+                            geo=geo,
+                            image=None,
+                            raw_snapshot_path=raw_snapshot.listing_json
+                            if raw_snapshot.listing_json.exists()
+                            else existing_snapshot_path,
+                            fetched_at=datetime.now(UTC),
+                            metadata_fetched_at=metadata_fetched_at,
+                            image_downloaded_at=None,
+                            status="failed",
+                            last_error=failure,
+                        ),
+                    )
+            except Exception:
+                pass
+            raise FetchPipelineError("image", failure) from exc
 
     persisted = False
-    status = "complete" if asset_status == "downloadable" else asset_status
+    if asset_status == AssetClassification.ORIGINAL_IMAGE.value:
+        status = "complete"
+    elif asset_status in {
+        AssetClassification.METADATA_ONLY.value,
+        AssetClassification.COG.value,
+        AssetClassification.TILE_LAYER.value,
+        AssetClassification.WMS.value,
+        AssetClassification.WMTS.value,
+        AssetClassification.EXTERNAL_TILE_LAYER.value,
+        AssetClassification.UNKNOWN.value,
+    }:
+        status = AssetClassification.METADATA_ONLY.value
+    else:
+        status = asset_status
     try:
         write = ListingWrite(
             metadata=metadata,
@@ -408,7 +452,7 @@ async def run_fetch_pipeline(
             metadata_fetched_at=metadata_fetched_at,
             image_downloaded_at=datetime.now(UTC) if image is not None else None,
             status=status,
-            last_error=None if asset_status == "downloadable" else asset_status,
+            last_error=None if status == "complete" else asset_status,
         )
         with session_factory.begin() as session:
             upsert_listing(session, write)

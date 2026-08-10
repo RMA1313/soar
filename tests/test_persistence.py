@@ -91,6 +91,21 @@ def test_listing_values_keeps_missing_optional_fields_null() -> None:
     assert values["image_path"] is None
 
 
+def test_listing_values_rejects_part_paths() -> None:
+    image = DownloadedImageAsset(
+        listing_id="142107",
+        path=Path("data/images/142107/original.part"),
+        mime_type="image/png",
+        bytes_written=123,
+        sha256="abc123",
+        width=10,
+        height=20,
+        status="downloaded",
+    )
+    with pytest.raises(ValueError):
+        listing_values(ListingWrite(metadata=_metadata(), image=image))
+
+
 def test_show_is_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     class Factory:
         def __call__(self) -> Any:

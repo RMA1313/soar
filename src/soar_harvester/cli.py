@@ -779,6 +779,7 @@ def _catalog_listing_ids(
     session_factory: Any,
     *,
     failed_only: bool,
+    recheck_terminal: bool,
 ) -> list[str]:
     with session_factory() as session:
         rows = session.execute(
@@ -801,6 +802,12 @@ def _catalog_listing_ids(
             if status != "failed":
                 continue
         elif status == "complete":
+            continue
+        elif not recheck_terminal and status in {
+            "metadata_only",
+            "unsupported_asset_type",
+            "inaccessible",
+        }:
             continue
         selected.append(str(source_id))
     return selected
@@ -1105,12 +1112,17 @@ def fetch_catalog(
     image_concurrency: int | None = typer.Option(None, "--image-concurrency"),
     force: bool = typer.Option(False, "--force"),
     failed_only: bool = typer.Option(False, "--failed-only"),
+    recheck_terminal: bool = typer.Option(False, "--recheck-terminal"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     settings = get_settings()
     logger = get_logger(command="fetch-catalog")
     session_factory = make_session_factory(settings.database_url)
-    listing_ids = _catalog_listing_ids(session_factory, failed_only=failed_only)
+    listing_ids = _catalog_listing_ids(
+        session_factory,
+        failed_only=failed_only,
+        recheck_terminal=recheck_terminal,
+    )
     if limit is not None:
         listing_ids = listing_ids[:limit]
     if not listing_ids:
@@ -1124,6 +1136,7 @@ def fetch_catalog(
         image_concurrency=effective_image_concurrency,
         force=force,
         failed_only=failed_only,
+        recheck_terminal=recheck_terminal,
     )
     try:
         output = _run_batch_fetch(
@@ -1187,3 +1200,43 @@ def retry(
         return
     for key, item in output.items():
         typer.echo(f"{key}: {item}")
+
+
+@app.command("repair-asset-paths")
+def repair_asset_paths(
+    limit: int | None = typer.Option(None, "--limit"),
+) -> None:
+    settings = get_settings()
+    session_factory = make_session_factory(settings.database_url)
+    repaired = 0
+    cleared = 0
+    with session_factory.begin() as session:
+        rows = session.execute(
+            select(Listing).where(Listing.source == "soar")
+        ).scalars().all()
+        for row in rows:
+            if limit is not None and repaired + cleared >= limit:
+                break
+            image_path = row.image_path
+            if not image_path or not image_path.endswith(".part"):
+                continue
+            listing_id = str(row.source_id)
+            inspected = inspect_downloaded_image(settings.data_dir, listing_id)
+            if inspected is not None and inspected.path.exists():
+                row.image_path = str(inspected.path)
+                row.image_mime = inspected.mime_type
+                row.image_width = inspected.width
+                row.image_height = inspected.height
+                row.image_size_bytes = inspected.bytes_written
+                row.image_sha256 = inspected.sha256
+                repaired += 1
+            else:
+                row.image_path = None
+                row.image_mime = None
+                row.image_width = None
+                row.image_height = None
+                row.image_size_bytes = None
+                row.image_sha256 = None
+                cleared += 1
+    typer.echo(f"repaired: {repaired}")
+    typer.echo(f"cleared: {cleared}")

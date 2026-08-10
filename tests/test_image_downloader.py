@@ -324,28 +324,75 @@ def test_resolve_listing_asset_source_uses_payload_url() -> None:
         },
         "142107",
     )
-    assert resolved.status == "downloadable"
+    assert resolved.status == "original_image"
     assert resolved.source is not None
     assert resolved.source.url.endswith("token=secret")
     assert resolved.source.requires_auth
 
 
-def test_resolve_listing_asset_source_marks_unsupported_types() -> None:
-    resolved = resolve_listing_asset_source(
-        {"listingType": "COLLECTION", "filename": "listing/prod/9/thumb.jpg"},
-        "9",
-    )
-    assert resolved.status == "unsupported_asset_type"
-    assert resolved.source is None
-
-
-def test_resolve_listing_asset_source_marks_missing_asset() -> None:
-    resolved = resolve_listing_asset_source(
-        {"listingType": "LO_FI", "isAccessibleToCurrentUser": True},
-        "9",
-    )
-    assert resolved.status == "no_original_asset"
-    assert resolved.source is None
+@pytest.mark.parametrize(
+    ("payload", "expected_status", "has_source"),
+    [
+        (
+            {
+                "listingType": "GIF",
+                "filename": "listing/prod/9/original.gif",
+                "isAccessibleToCurrentUser": True,
+            },
+            "original_image",
+            True,
+        ),
+        (
+            {
+                "listingType": "IMAGE",
+                "filename": "listing/prod/9/original.jpg",
+                "filenameOptimized": "listing/prod/9/optimized.avif",
+                "isAccessibleToCurrentUser": True,
+            },
+            "original_image",
+            True,
+        ),
+        (
+            {"listingType": "COG", "tileUrl": "https://example.test/tile"},
+            "cog",
+            False,
+        ),
+        (
+            {"listingType": "TILE_LAYER", "tileUrl": "https://example.test/tile"},
+            "tile_layer",
+            False,
+        ),
+        (
+            {"listingType": "WMS", "serverUrl": "https://example.test/wms"},
+            "wms",
+            False,
+        ),
+        (
+            {"listingType": "WMTS", "serverUrl": "https://example.test/wmts"},
+            "wmts",
+            False,
+        ),
+        (
+            {
+                "listingType": "EXTERNAL_TILE_LAYER",
+                "tileUrl": "https://example.test/tms",
+            },
+            "external_tile_layer",
+            False,
+        ),
+        (
+            {"listingType": "COLLECTION", "filename": "listing/prod/9/thumb.jpg"},
+            "metadata_only",
+            False,
+        ),
+    ],
+)
+def test_resolve_listing_asset_source_classifies_known_types(
+    payload: dict[str, Any], expected_status: str, has_source: bool
+) -> None:
+    resolved = resolve_listing_asset_source(payload, "9")
+    assert resolved.status == expected_status
+    assert (resolved.source is not None) is has_source
 
 
 def test_download_command_help_includes_new_command() -> None:

@@ -198,7 +198,7 @@ async def test_fetch_pipeline_happy_path(
 
     assert result.persisted
     assert result.download_status == "downloaded"
-    assert result.asset_status == "downloadable"
+    assert result.asset_status == "original_image"
     assert result.image_path is not None
     assert result.image_path.endswith("original.gif")
     assert result.acquisition_path == "api"
@@ -259,7 +259,7 @@ async def test_fetch_pipeline_reuses_existing_image(
     result = await run_fetch_pipeline(settings=settings, value="142107")
 
     assert result.download_status == "existing"
-    assert result.asset_status == "downloadable"
+    assert result.asset_status == "original_image"
     assert result.image_skipped
 
 
@@ -296,6 +296,67 @@ async def test_fetch_pipeline_reports_stage_failures(
     with pytest.raises(FetchPipelineError) as excinfo:
         await run_fetch_pipeline(settings=settings, value="142107")
     assert excinfo.value.stage == "fetch"
+
+
+@pytest.mark.asyncio
+async def test_fetch_pipeline_persists_failed_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def fetch_listing(self: Any, listing_id: str) -> _Result:
+        return _Result(observation=_record(), raw_payload={"listingType": "GIF"})
+
+    def save_raw_snapshot(**kwargs: Any) -> RawSnapshotPaths:
+        listing_dir = tmp_path / "raw" / "142107"
+        listing_dir.mkdir(parents=True, exist_ok=True)
+        listing_json = listing_dir / "listing.json"
+        listing_json.write_text("{}", encoding="utf-8")
+        return RawSnapshotPaths(
+            listing_dir=listing_dir,
+            listing_json=listing_json,
+            crawl_json=listing_dir / "crawl.json",
+        )
+
+    async def download_original_image(**kwargs: Any) -> DownloadedImageAsset:
+        raise RuntimeError("download boom")
+
+    def upsert_listing(_session: Any, item: Any) -> Any:
+        captured["status"] = item.status
+        captured["last_error"] = item.last_error
+        return None
+
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.SoarClient.fetch_listing", fetch_listing
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.save_raw_snapshot", save_raw_snapshot
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.download_original_image", download_original_image
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.make_session_factory",
+        lambda _: _SessionFactory({}),
+    )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", upsert_listing)
+
+    settings = type(
+        "S",
+        (),
+        {
+            "soar_base_url": "https://beta.soar.earth",
+            "data_dir": str(tmp_path),
+            "database_url": "postgresql://example",
+        },
+    )()
+    with pytest.raises(FetchPipelineError) as excinfo:
+        await run_fetch_pipeline(settings=settings, value="142107")
+
+    assert excinfo.value.stage == "image"
+    assert captured["status"] == "failed"
+    assert captured["last_error"].startswith("image:")
 
 
 @pytest.mark.asyncio
@@ -413,7 +474,7 @@ async def test_fetch_pipeline_marks_unsupported_listing_without_downloading(
     )()
     result = await run_fetch_pipeline(settings=settings, value="142107")
 
-    assert result.asset_status == "unsupported_asset_type"
+    assert result.asset_status == "metadata_only"
     assert result.download_status is None
 
 

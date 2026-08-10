@@ -4,6 +4,7 @@ import hashlib
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -46,6 +47,19 @@ class ResolvedAssetSource:
     source: AssetSource | None
     status: str
     reason: str | None = None
+
+
+class AssetClassification(StrEnum):
+    ORIGINAL_IMAGE = "original_image"
+    COG = "cog"
+    TILE_LAYER = "tile_layer"
+    WMS = "wms"
+    WMTS = "wmts"
+    EXTERNAL_TILE_LAYER = "external_tile_layer"
+    METADATA_ONLY = "metadata_only"
+    INACCESSIBLE = "inaccessible"
+    UNKNOWN = "unknown"
+    UNSUPPORTED_ASSET_TYPE = "unsupported_asset_type"
 
 
 @dataclass(slots=True, frozen=True)
@@ -117,9 +131,18 @@ def resolve_original_asset_source(
     )
 
 
-_DOWNLOADABLE_LISTING_TYPES = {
-    "GIF",
-    "LO_FI",
+_ORIGINAL_DOWNLOADABLE_LISTING_TYPES = {"GIF", "IMAGE", "LO_FI"}
+_SERVICE_BACKED_LISTING_TYPES = {
+    "COG": AssetClassification.COG,
+    "TILE_LAYER": AssetClassification.TILE_LAYER,
+    "WMS": AssetClassification.WMS,
+    "WMTS": AssetClassification.WMTS,
+    "EXTERNAL_TILE_LAYER": AssetClassification.EXTERNAL_TILE_LAYER,
+}
+_TERMINAL_LISTING_TYPES = {
+    "COLLECTION",
+    "AUDIO",
+    "VIDEO",
 }
 
 
@@ -156,33 +179,48 @@ def resolve_listing_asset_source(
                         token in value for token in ("token=", "signature=")
                         ),
                     ),
-                status="downloadable",
+                status=AssetClassification.ORIGINAL_IMAGE.value,
             )
 
     listing_type = _listing_type(payload)
-    if listing_type is not None and listing_type not in _DOWNLOADABLE_LISTING_TYPES:
+    accessible = bool(payload.get("isAccessibleToCurrentUser", True))
+    premium_gated = bool(payload.get("isPremiumGated", False))
+    if not accessible or premium_gated:
         return ResolvedAssetSource(
             source=None,
-            status="unsupported_asset_type",
+            status=AssetClassification.INACCESSIBLE.value,
             reason=listing_type,
         )
-
-    if not _likely_image_type(payload):
+    if listing_type in _ORIGINAL_DOWNLOADABLE_LISTING_TYPES:
+        if not _likely_image_type(payload) and listing_type != "GIF":
+            return ResolvedAssetSource(
+                source=None,
+                status=AssetClassification.UNKNOWN.value,
+                reason=listing_type,
+            )
+        return ResolvedAssetSource(
+            source=AssetSource(
+                url=f"https://sp.soar.earth/listing-original/{listing_id}?subdomain=soar.earth",
+                requires_auth=False,
+            ),
+            status=AssetClassification.ORIGINAL_IMAGE.value,
+        )
+    if listing_type in _SERVICE_BACKED_LISTING_TYPES:
         return ResolvedAssetSource(
             source=None,
-            status="no_original_asset",
+            status=_SERVICE_BACKED_LISTING_TYPES[listing_type].value,
             reason=listing_type,
         )
-
-    requires_auth = not bool(payload.get("isAccessibleToCurrentUser", True)) or bool(
-        payload.get("isPremiumGated", False)
-    )
+    if listing_type in _TERMINAL_LISTING_TYPES:
+        return ResolvedAssetSource(
+            source=None,
+            status=AssetClassification.METADATA_ONLY.value,
+            reason=listing_type,
+        )
     return ResolvedAssetSource(
-        source=AssetSource(
-            url=f"https://sp.soar.earth/listing-original/{listing_id}?subdomain=soar.earth",
-            requires_auth=requires_auth,
-        ),
-        status="downloadable",
+        source=None,
+        status=AssetClassification.UNKNOWN.value,
+        reason=listing_type,
     )
 
 

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from soar_harvester.cli import app
+from soar_harvester.cli import _catalog_listing_ids, app
 from soar_harvester.discovery import DiscoveryPage
 
 
@@ -57,6 +57,21 @@ class _FakeSession:
         if "discovery_catalog" in text:
             return _FakeResult((1,) if self.catalog_source_ids else None)
         return _FakeResult(None)
+
+
+class _CatalogSession:
+    def __init__(self, rows: list[tuple[str, str | None]]) -> None:
+        self.rows = rows
+
+    def execute(self, statement: Any) -> Any:
+        class _Result:
+            def __init__(self, rows: list[tuple[str, str | None]]) -> None:
+                self._rows = rows
+
+            def all(self) -> list[tuple[str, str | None]]:
+                return self._rows
+
+        return _Result(self.rows)
 
 
 class _FakeSessionFactory:
@@ -182,6 +197,41 @@ def test_help_shows_db_check() -> None:
     assert "show" in result.output
     assert "discovery-probe" in result.output
     assert "discover" in result.output
+
+
+def test_catalog_listing_ids_skips_terminal_rows_by_default() -> None:
+    class Factory:
+        def __call__(self) -> Any:
+            return nullcontext(
+                _CatalogSession(
+                    [
+                        ("1", "complete"),
+                        ("2", "metadata_only"),
+                        ("3", "failed"),
+                        ("4", "pending"),
+                    ]
+                )
+            )
+
+    result = _catalog_listing_ids(Factory(), failed_only=False, recheck_terminal=False)
+    assert result == ["3", "4"]
+
+
+def test_catalog_listing_ids_rechecks_terminal_rows_when_requested() -> None:
+    class Factory:
+        def __call__(self) -> Any:
+            return nullcontext(
+                _CatalogSession(
+                    [
+                        ("1", "metadata_only"),
+                        ("2", "unsupported_asset_type"),
+                        ("3", "inaccessible"),
+                    ]
+                )
+            )
+
+    result = _catalog_listing_ids(Factory(), failed_only=False, recheck_terminal=True)
+    assert result == ["1", "2", "3"]
 
 
 def test_discover_resumes_from_checkpoint_offset(
@@ -346,7 +396,9 @@ def test_fetch_catalog_failed_only_selection(
 
     from soar_harvester.cli import _catalog_listing_ids
 
-    assert _catalog_listing_ids(factory, failed_only=True) == ["2"]
+    assert _catalog_listing_ids(
+        factory, failed_only=True, recheck_terminal=False
+    ) == ["2"]
 
 
 def test_fetch_batch_concurrency_is_bounded(

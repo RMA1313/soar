@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     Float,
     Index,
@@ -34,6 +35,10 @@ class Listing(Base):
     __tablename__ = "listings"
     __table_args__ = (
         UniqueConstraint("source", "source_id", name="uq_listings_source_source_id"),
+        CheckConstraint(
+            "image_path IS NULL OR image_path NOT LIKE '%.part'",
+            name="ck_listings_image_path_not_part",
+        ),
         Index("ix_listings_center", "center", postgresql_using="gist"),
         Index("ix_listings_footprint", "footprint", postgresql_using="gist"),
         Index("ix_listings_imagery_date", "imagery_date"),

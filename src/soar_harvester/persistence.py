@@ -89,6 +89,8 @@ def listing_values(item: ListingWrite) -> dict[str, Any]:
     bounds = geo.bounds if geo else None
     center = geo.center if geo else None
     image = item.image
+    if image is not None and str(image.path).endswith(".part"):
+        raise ValueError("image_path must not end with .part")
     return {
         "source": "soar",
         "source_id": metadata.listing_id,
