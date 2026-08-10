@@ -58,6 +58,7 @@ class AssetClassification(StrEnum):
     EXTERNAL_TILE_LAYER = "external_tile_layer"
     METADATA_ONLY = "metadata_only"
     INACCESSIBLE = "inaccessible"
+    NO_ORIGINAL_ASSET = "no_original_asset"
     UNKNOWN = "unknown"
     UNSUPPORTED_ASSET_TYPE = "unsupported_asset_type"
 
@@ -189,6 +190,25 @@ def resolve_listing_asset_source(
         return ResolvedAssetSource(
             source=None,
             status=AssetClassification.INACCESSIBLE.value,
+            reason=listing_type,
+        )
+    if listing_type == "WMS":
+        server_url = payload.get("serverUrl")
+        tile_url = payload.get("tileUrl")
+        service_url = None
+        if isinstance(server_url, str) and _is_http_url(server_url):
+            service_url = server_url
+        elif isinstance(tile_url, str) and _is_http_url(tile_url):
+            service_url = tile_url
+        if service_url is not None:
+            return ResolvedAssetSource(
+                source=None,
+                status=AssetClassification.WMS.value,
+                reason=listing_type,
+            )
+        return ResolvedAssetSource(
+            source=None,
+            status=AssetClassification.NO_ORIGINAL_ASSET.value,
             reason=listing_type,
         )
     if listing_type in _ORIGINAL_DOWNLOADABLE_LISTING_TYPES:

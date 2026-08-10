@@ -368,6 +368,11 @@ def test_resolve_listing_asset_source_uses_payload_url() -> None:
             False,
         ),
         (
+            {"listingType": "WMS"},
+            "no_original_asset",
+            False,
+        ),
+        (
             {"listingType": "WMTS", "serverUrl": "https://example.test/wmts"},
             "wmts",
             False,
@@ -393,6 +398,19 @@ def test_resolve_listing_asset_source_classifies_known_types(
     resolved = resolve_listing_asset_source(payload, "9")
     assert resolved.status == expected_status
     assert (resolved.source is not None) is has_source
+
+
+def test_resolve_listing_asset_source_marks_wms_inaccessible_when_gated() -> None:
+    resolved = resolve_listing_asset_source(
+        {
+            "listingType": "WMS",
+            "serverUrl": "https://example.test/wms",
+            "isAccessibleToCurrentUser": False,
+        },
+        "9",
+    )
+    assert resolved.status == "inaccessible"
+    assert resolved.source is None
 
 
 def test_download_command_help_includes_new_command() -> None:

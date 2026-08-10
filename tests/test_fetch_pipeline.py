@@ -479,6 +479,124 @@ async def test_fetch_pipeline_marks_unsupported_listing_without_downloading(
 
 
 @pytest.mark.asyncio
+async def test_fetch_pipeline_marks_wms_service_only_without_downloading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store: dict[str, Any] = {}
+
+    async def fetch_listing(self: Any, listing_id: str) -> _Result:
+        return _Result(
+            observation=_record(),
+            raw_payload={
+                "listingType": "WMS",
+                "serverUrl": "https://example.test/wms",
+                "title": "Service-only",
+            },
+        )
+
+    def save_raw_snapshot(**kwargs: Any) -> RawSnapshotPaths:
+        listing_dir = tmp_path / "raw" / "142107"
+        listing_dir.mkdir(parents=True, exist_ok=True)
+        listing_json = listing_dir / "listing.json"
+        listing_json.write_text("{}", encoding="utf-8")
+        return RawSnapshotPaths(
+            listing_dir=listing_dir,
+            listing_json=listing_json,
+            crawl_json=listing_dir / "crawl.json",
+        )
+
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.SoarClient.fetch_listing", fetch_listing
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.save_raw_snapshot", save_raw_snapshot
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.make_session_factory",
+        lambda _: _SessionFactory(store),
+    )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", lambda *_: None)
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.download_original_image",
+        lambda **_: pytest.fail("download should not run"),
+    )
+
+    settings = type(
+        "S",
+        (object,),
+        {
+            "soar_base_url": "https://beta.soar.earth",
+            "data_dir": str(tmp_path),
+            "database_url": "postgresql://example",
+        },
+    )()
+    result = await run_fetch_pipeline(settings=settings, value="142107")
+
+    assert result.asset_status == "wms"
+    assert result.download_status is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_pipeline_marks_wms_inaccessible_without_downloading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store: dict[str, Any] = {}
+
+    async def fetch_listing(self: Any, listing_id: str) -> _Result:
+        return _Result(
+            observation=_record(),
+            raw_payload={
+                "listingType": "WMS",
+                "serverUrl": "https://example.test/wms",
+                "isAccessibleToCurrentUser": False,
+            },
+        )
+
+    def save_raw_snapshot(**kwargs: Any) -> RawSnapshotPaths:
+        listing_dir = tmp_path / "raw" / "142107"
+        listing_dir.mkdir(parents=True, exist_ok=True)
+        listing_json = listing_dir / "listing.json"
+        listing_json.write_text("{}", encoding="utf-8")
+        return RawSnapshotPaths(
+            listing_dir=listing_dir,
+            listing_json=listing_json,
+            crawl_json=listing_dir / "crawl.json",
+        )
+
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.SoarClient.fetch_listing", fetch_listing
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.save_raw_snapshot", save_raw_snapshot
+    )
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.make_session_factory",
+        lambda _: _SessionFactory(store),
+    )
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.get_listing", lambda *_: None)
+    monkeypatch.setattr("soar_harvester.fetch_pipeline.upsert_listing", lambda *_: None)
+    monkeypatch.setattr(
+        "soar_harvester.fetch_pipeline.download_original_image",
+        lambda **_: pytest.fail("download should not run"),
+    )
+
+    settings = type(
+        "S",
+        (object,),
+        {
+            "soar_base_url": "https://beta.soar.earth",
+            "data_dir": str(tmp_path),
+            "database_url": "postgresql://example",
+        },
+    )()
+    result = await run_fetch_pipeline(settings=settings, value="142107")
+
+    assert result.asset_status == "inaccessible"
+    assert result.download_status is None
+
+
+@pytest.mark.asyncio
 async def test_fetch_pipeline_force_redownloads_image(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

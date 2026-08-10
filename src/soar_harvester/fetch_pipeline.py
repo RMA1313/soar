@@ -105,6 +105,8 @@ def _is_terminal_asset_status(status: str) -> bool:
         AssetClassification.METADATA_ONLY.value,
         AssetClassification.UNSUPPORTED_ASSET_TYPE.value,
         AssetClassification.INACCESSIBLE.value,
+        AssetClassification.WMS.value,
+        AssetClassification.NO_ORIGINAL_ASSET.value,
     }
 
 
@@ -435,6 +437,7 @@ async def run_fetch_pipeline(
         AssetClassification.WMS.value,
         AssetClassification.WMTS.value,
         AssetClassification.EXTERNAL_TILE_LAYER.value,
+        AssetClassification.NO_ORIGINAL_ASSET.value,
         AssetClassification.UNKNOWN.value,
     }:
         status = AssetClassification.METADATA_ONLY.value
