@@ -330,6 +330,19 @@ def test_resolve_listing_asset_source_uses_payload_url() -> None:
     assert resolved.source.requires_auth
 
 
+def test_resolve_listing_asset_source_ignores_generic_url_for_wms() -> None:
+    resolved = resolve_listing_asset_source(
+        {
+            "listingType": "WMS",
+            "url": "https://short-preview.soar.earth/prod/wms/legend/9.png",
+        },
+        "9",
+    )
+    assert resolved.status == "no_original_asset"
+    assert resolved.source is None
+    assert resolved.kind == "unknown"
+
+
 @pytest.mark.parametrize(
     ("payload", "expected_status", "has_source"),
     [
@@ -364,6 +377,16 @@ def test_resolve_listing_asset_source_uses_payload_url() -> None:
         ),
         (
             {"listingType": "WMS", "serverUrl": "https://example.test/wms"},
+            "wms",
+            False,
+        ),
+        (
+            {"listingType": "WMS", "legendUrl": "https://example.test/legend.png"},
+            "wms",
+            False,
+        ),
+        (
+            {"listingType": "WMS", "previewUrl": "https://example.test/preview.png"},
             "wms",
             False,
         ),
@@ -411,6 +434,20 @@ def test_resolve_listing_asset_source_marks_wms_inaccessible_when_gated() -> Non
     )
     assert resolved.status == "inaccessible"
     assert resolved.source is None
+
+
+def test_resolve_listing_asset_source_reports_verified_wms_original() -> None:
+    resolved = resolve_listing_asset_source(
+        {
+            "listingType": "WMS",
+            "original_image_url": "https://cdn.example/original.png?signature=abc",
+        },
+        "9",
+    )
+    assert resolved.status == "original_image"
+    assert resolved.kind == "original_asset"
+    assert resolved.source is not None
+    assert resolved.source.requires_auth
 
 
 def test_download_command_help_includes_new_command() -> None:

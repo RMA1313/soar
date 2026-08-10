@@ -42,10 +42,19 @@ class AssetSource:
     requires_auth: bool = False
 
 
+class AssetSourceKind(StrEnum):
+    ORIGINAL_ASSET = "original_asset"
+    LEGEND = "legend"
+    PREVIEW = "preview"
+    WMS_SERVICE = "wms_service"
+    UNKNOWN = "unknown"
+
+
 @dataclass(slots=True, frozen=True)
 class ResolvedAssetSource:
     source: AssetSource | None
     status: str
+    kind: AssetSourceKind = AssetSourceKind.UNKNOWN
     reason: str | None = None
 
 
@@ -119,7 +128,7 @@ AuthCookieProvider = Callable[[], Awaitable[dict[str, str]]]
 def resolve_original_asset_source(
     payload: dict[str, Any], listing_id: str
 ) -> AssetSource:
-    for key in ("image_url", "original_image_url", "original_url", "url"):
+    for key in ("image_url", "original_image_url", "original_url"):
         value = payload.get(key)
         if isinstance(value, str) and value.startswith("http"):
             return AssetSource(
@@ -167,10 +176,31 @@ def _likely_image_type(payload: dict[str, Any]) -> bool:
     return suffix in {".gif", ".png", ".jpg", ".jpeg", ".webp"}
 
 
-def resolve_listing_asset_source(
-    payload: dict[str, Any], listing_id: str
-) -> ResolvedAssetSource:
-    for key in ("image_url", "original_image_url", "original_url", "url"):
+def _classify_wms_asset(payload: dict[str, Any]) -> ResolvedAssetSource:
+    for key in ("legendUrl", "legend_url", "previewUrl", "thumbnailUrl"):
+        value = payload.get(key)
+        if isinstance(value, str) and _is_http_url(value):
+            kind = (
+                AssetSourceKind.LEGEND
+                if "legend" in key.lower()
+                else AssetSourceKind.PREVIEW
+            )
+            return ResolvedAssetSource(
+                source=None,
+                status=AssetClassification.WMS.value,
+                kind=kind,
+                reason=key,
+            )
+    for key in ("serverUrl", "serviceUrl", "wmsUrl", "tileUrl"):
+        value = payload.get(key)
+        if isinstance(value, str) and _is_http_url(value):
+            return ResolvedAssetSource(
+                source=None,
+                status=AssetClassification.WMS.value,
+                kind=AssetSourceKind.WMS_SERVICE,
+                reason=key,
+            )
+    for key in ("image_url", "original_image_url", "original_url"):
         value = payload.get(key)
         if isinstance(value, str) and _is_http_url(value):
             return ResolvedAssetSource(
@@ -178,9 +208,35 @@ def resolve_listing_asset_source(
                     url=value,
                     requires_auth=any(
                         token in value for token in ("token=", "signature=")
-                        ),
                     ),
+                ),
                 status=AssetClassification.ORIGINAL_IMAGE.value,
+                kind=AssetSourceKind.ORIGINAL_ASSET,
+                reason=key,
+            )
+    return ResolvedAssetSource(
+        source=None,
+        status=AssetClassification.NO_ORIGINAL_ASSET.value,
+        kind=AssetSourceKind.UNKNOWN,
+        reason="WMS",
+    )
+
+
+def resolve_listing_asset_source(
+    payload: dict[str, Any], listing_id: str
+) -> ResolvedAssetSource:
+    for key in ("image_url", "original_image_url", "original_url"):
+        value = payload.get(key)
+        if isinstance(value, str) and _is_http_url(value):
+            return ResolvedAssetSource(
+                source=AssetSource(
+                    url=value,
+                    requires_auth=any(
+                        token in value for token in ("token=", "signature=")
+                    ),
+                ),
+                status=AssetClassification.ORIGINAL_IMAGE.value,
+                kind=AssetSourceKind.ORIGINAL_ASSET,
             )
 
     listing_type = _listing_type(payload)
@@ -193,24 +249,7 @@ def resolve_listing_asset_source(
             reason=listing_type,
         )
     if listing_type == "WMS":
-        server_url = payload.get("serverUrl")
-        tile_url = payload.get("tileUrl")
-        service_url = None
-        if isinstance(server_url, str) and _is_http_url(server_url):
-            service_url = server_url
-        elif isinstance(tile_url, str) and _is_http_url(tile_url):
-            service_url = tile_url
-        if service_url is not None:
-            return ResolvedAssetSource(
-                source=None,
-                status=AssetClassification.WMS.value,
-                reason=listing_type,
-            )
-        return ResolvedAssetSource(
-            source=None,
-            status=AssetClassification.NO_ORIGINAL_ASSET.value,
-            reason=listing_type,
-        )
+        return _classify_wms_asset(payload)
     if listing_type in _ORIGINAL_DOWNLOADABLE_LISTING_TYPES:
         if not _likely_image_type(payload) and listing_type != "GIF":
             return ResolvedAssetSource(

@@ -401,6 +401,37 @@ def test_fetch_catalog_failed_only_selection(
     ) == ["2"]
 
 
+def test_fetch_catalog_skips_wms_terminal_rows(
+    monkeypatch: pytest.MonkeyPatch, fake_settings: None
+) -> None:
+    class _Session:
+        def __init__(self) -> None:
+            self.rows = [("1", "wms"), ("2", "metadata_only"), ("3", "failed")]
+
+        def execute(self, statement: Any) -> Any:
+            class _Result:
+                def __init__(self, rows: list[tuple[str, Any]]) -> None:
+                    self._rows = rows
+
+                def all(self) -> list[tuple[str, Any]]:
+                    return self._rows
+
+            return _Result(self.rows)
+
+    class _Factory:
+        def __call__(self) -> Any:
+            return nullcontext(_Session())
+
+    factory = _Factory()
+    monkeypatch.setattr("soar_harvester.cli.make_session_factory", lambda _: factory)
+
+    from soar_harvester.cli import _catalog_listing_ids
+
+    assert _catalog_listing_ids(
+        factory, failed_only=False, recheck_terminal=False
+    ) == ["3"]
+
+
 def test_fetch_batch_concurrency_is_bounded(
     monkeypatch: pytest.MonkeyPatch, fake_settings: None, tmp_path: Any
 ) -> None:

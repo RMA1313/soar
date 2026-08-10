@@ -807,6 +807,7 @@ def _catalog_listing_ids(
             "metadata_only",
             "unsupported_asset_type",
             "inaccessible",
+            "wms",
         }:
             continue
         selected.append(str(source_id))

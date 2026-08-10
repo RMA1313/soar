@@ -11,6 +11,7 @@ import httpx
 from soar_harvester.db import make_session_factory
 from soar_harvester.image_downloader import (
     AssetClassification,
+    AssetSourceKind,
     DownloadedImageAsset,
     ImageDownloadAuthError,
     download_original_image,
@@ -370,7 +371,7 @@ async def run_fetch_pipeline(
     asset_resolution = resolve_listing_asset_source(raw_payload, listing_id)
     image: DownloadedImageAsset | None = existing_image
     asset_status = asset_resolution.status
-    if asset_status == AssetClassification.ORIGINAL_IMAGE.value and (
+    if asset_resolution.kind == AssetSourceKind.ORIGINAL_ASSET and (
         force or image is None
     ):
         try:
@@ -428,7 +429,7 @@ async def run_fetch_pipeline(
             raise FetchPipelineError("image", failure) from exc
 
     persisted = False
-    if asset_status == AssetClassification.ORIGINAL_IMAGE.value:
+    if asset_resolution.kind == AssetSourceKind.ORIGINAL_ASSET:
         status = "complete"
     elif asset_status in {
         AssetClassification.METADATA_ONLY.value,
